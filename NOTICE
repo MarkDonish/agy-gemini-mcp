@@ -1,0 +1,20 @@
+Gemini Web Bridge MCP
+
+Based on Antigravity Universal AI Bridge v2.2.1
+Upstream copyright (C) 2026 Eyad / Trignod.ai
+Upstream repository: https://github.com/Eyad-Eladawy/antigravity-universal-ai-bridge
+Upstream revision: eba2721c34a41791d12a1d087b103c250e74143b
+Upstream tag: v2.2.1
+
+Modified on 2026-12-08. This version limits the bridge to web Gemini and adds
+mutual HMAC pairing, isolated container execution, an explicit MCP skill, and
+browser controls for reviewing or automatically sending prompts. The Chrome
+icons retain the upstream artwork with ancillary PNG metadata removed.
+
+This work is licensed under the GNU General Public License as published by the
+Free Software Foundation, version 3 or (at your option) any later version.
+It is distributed without any warranty. See LICENSE for the full text.
+
+Third-party packages and the Node.js base image retain their own license terms.
+The Dockerfile and dependency lockfile document the inputs for rebuilding the
+MCP image from this source tree.

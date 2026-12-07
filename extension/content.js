@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Upstream copyright (C) 2026 Eyad / Trignod.ai. See NOTICE.
+// Modified 2026-12-08 for Gemini-only access, paired requests and per-profile review.
+(() => {
+    'use strict';
+
+    const editorSelector = 'div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"]';
+    const sendSelector = 'button.send-button, button[data-test-id="send-button"], button[aria-label="Send" i], button[aria-label="Send message" i], button[aria-label="Submit" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="發送"], button[aria-label="傳送訊息"]';
+    const stopSelector = 'button.stop-button, button[aria-label*="Stop" i], button[aria-label*="停止"]';
+    const accountSelector = '[aria-label*="Google Account" i], [aria-label*="Google 帐号"], [aria-label*="Google 账号"], [aria-label*="Google 帳戶"]';
+    const attachmentSelector = 'file-preview, uploader-file-preview, attachment-preview, .attachment-chip, .file-preview, .upload-preview, [data-test-id*="file-preview"], [aria-label*="Remove file" i], [aria-label*="Remove attachment" i], [aria-label*="移除文件"], [aria-label*="移除附件"]';
+    const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label*="複製回覆"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"]';
+    const errorSelector = '[role="alert"], .generation-error, .response-error, [data-test-id="response-error"], [data-test-id="generation-stopped"]';
+    const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const STORAGE_KEY = 'agyBridgeAutoSend';
+
+    let socket = null;
+    let pending = null;
+    let autoSend = false;
+
+    // Isolate the extension controls from page styles.
+    const host = document.createElement('div');
+    const shadow = host.attachShadow({mode: 'closed'});
+    const bar = document.createElement('div');
+    bar.style.cssText = 'all:initial;position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483647;display:inline-flex;align-items:center;gap:6px;font:600 13px system-ui;';
+
+    const pillCss = 'all:initial;color:#fff;border:1px solid #62666d;border-radius:20px;padding:7px 14px;font:600 13px system-ui;cursor:pointer;box-shadow:0 2px 6px #0005;white-space:nowrap;';
+    const status = document.createElement('button');
+    status.type = 'button';
+    status.style.cssText = pillCss + 'background:#202124;';
+
+    const modeBtn = document.createElement('button');
+    modeBtn.type = 'button';
+    modeBtn.disabled = true;
+    modeBtn.style.cssText = pillCss + 'background:#303134;padding:7px 12px;font-size:12px;';
+    modeBtn.title = '切换发送模式：逐次审阅（弹窗确认）或自动发送（免弹窗直接发给当前会话）';
+
+    bar.append(status, modeBtn);
+    shadow.append(bar);
+    document.documentElement.append(host);
+
+    function renderMode() {
+        modeBtn.textContent = autoSend ? '自动发送：开' : '审阅模式';
+        modeBtn.style.background = autoSend ? '#1f4e5f' : '#303134';
+        modeBtn.style.borderColor = autoSend ? '#3c8da8' : '#62666d';
+    }
+
+    async function storedAutoSend() {
+        try {
+            return (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] === true;
+        } catch {
+            return false;
+        }
+    }
+
+    function show(label, color = '#202124') {
+        status.textContent = label;
+        status.style.background = color;
+    }
+
+    function idle() {
+        show('连接到 Antigravity');
+    }
+
+    function connected() {
+        show('已连接 Antigravity · 点击断开', '#285634');
+    }
+
+    const visible = el => !!el && el.getClientRects().length > 0;
+    const visibleElement = selector => [...document.querySelectorAll(selector)].find(visible);
+    const currentAccount = () => visibleElement(accountSelector)?.getAttribute('aria-label') || '';
+    const isChat = () => /^\/(?:u\/\d+\/)?app(?:\/[^/]+)?\/?$/.test(location.pathname);
+    const accountSlot = url => (new URL(url).pathname.match(/^\/u\/(\d+)\//) || [])[1] || '';
+    const isNewChatUrl = url => /^\/(?:u\/\d+\/)?app\/?$/.test(new URL(url).pathname);
+
+    function assertContext(req, exactURL = true) {
+        if (pending !== req || socket !== req.socket || socket.readyState !== WebSocket.OPEN ||
+            !isChat() || currentAccount() !== req.account || (exactURL && location.href !== req.url)) {
+            throw new Error('配对连接、账号或会话已变更，请重新发起任务。');
+        }
+        if (req.stopped) throw new Error('用户停止了 Gemini 生成，已放弃不完整的答复。');
+    }
+
+    function composerOf(editor) {
+        return editor.closest('input-area-v2, input-container, chat-input, .input-area, .input-area-container, form');
+    }
+
+    function hasAttachments(composer) {
+        if ([...document.querySelectorAll('input[type="file"]')].some(el => el.files?.length)) return true;
+        return [...composer.querySelectorAll(attachmentSelector)].some(visible);
+    }
+
+    function reviewPages(text) {
+        const pages = [];
+        let page = '';
+        let lines = 1;
+        for (const ch of text) {
+            if (page.length >= 460 || lines >= 8) {
+                pages.push(page);
+                page = '';
+                lines = 1;
+            }
+            page += ch;
+            if (ch === '\n') lines++;
+        }
+        if (page) pages.push(page);
+        return pages;
+    }
+
+    function review(req) {
+        const pages = reviewPages(req.prompt);
+        for (let i = 0; i < pages.length; i++) {
+            assertContext(req);
+            if (Date.now() >= req.expiresAt) throw new Error('审阅已超时。');
+            if (!window.confirm('待发送正文 · ' + (i + 1) + '/' + pages.length + '\n确定继续审阅，取消结束任务。\n\n' + pages[i])) {
+                throw new Error('用户取消了发送。');
+            }
+        }
+        assertContext(req);
+        if (Date.now() >= req.expiresAt) throw new Error('审阅已超时。');
+        if (!window.confirm('发送刚刚审阅的完整内容到此 Gemini 会话？\n\n' + location.origin + location.pathname + '\n' +
+            (req.account || '请核对网页中当前已登录的账号。') + '\n请确认输入框为空且没有附件。')) throw new Error('用户取消了发送。');
+        if (Date.now() >= req.expiresAt) throw new Error('审阅已超时。');
+    }
+
+    function currentComposer(req) {
+        assertContext(req);
+        const editors = [...document.querySelectorAll(editorSelector)].filter(visible);
+        const editor = editors[0];
+        const composer = editor && composerOf(editor);
+        if (editors.length !== 1 || !composer || visibleElement(stopSelector) || hasAttachments(composer)) {
+            throw new Error('请打开空闲的 Gemini 对话并清除已选附件。');
+        }
+        return editor;
+    }
+
+    function putText(editor, text) {
+        editor.focus();
+        const range = document.createRange();
+        range.selectNodeContents(editor);
+        range.collapse(true);
+        const selection = window.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        if (!document.execCommand('insertText', false, text)) {
+            editor.innerText = text;
+            editor.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: text}));
+        }
+    }
+
+    const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const draft = editor => editor.innerText.replace(/\r\n?/g, '\n').replace(/\n$/, '');
+    const responses = () => {
+        const turns = [...document.querySelectorAll('model-response')];
+        return turns.length ? turns : [...document.querySelectorAll('message-content')];
+    };
+    const queries = () => [...document.querySelectorAll('user-query')];
+    function cleanResponse(turn) {
+        const body = turn.matches('message-content') ? turn : turn.querySelector('message-content, .model-response-text');
+        return body?.innerText.trim() || '';
+    }
+    function matchesPrompt(displayedText, expectedPrompt) {
+        const got = normalize(displayedText || '');
+        const want = normalize(expectedPrompt || '');
+        if (!got || !want) return false;
+        if (got === want || got.includes(want)) return true;
+        // Handle collapsed long user prompts (e.g. "Show more") by matching a substantial prefix.
+        if (want.length > 120 && got.length >= 80 && want.startsWith(got.slice(0, 80))) return true;
+        return false;
+    }
+
+    async function execute(req, skipReview = false) {
+        const editor = currentComposer(req);
+        if (editor.innerText.trim()) throw new Error('输入框已有草稿，请先处理草稿。');
+        if (!skipReview) {
+            review(req);
+            if (currentComposer(req) !== editor || editor.innerText.trim()) throw new Error('输入框或草稿已变更。');
+        }
+        const priorQueries = queries().length;
+        const priorResponses = responses().length;
+        putText(editor, req.prompt);
+
+        let sent = false;
+        const expectedNorm = normalize(req.prompt);
+        for (let i = 0; i < 20; i++) {
+            await sleep(250);
+            if (currentComposer(req) !== editor || normalize(draft(editor)) !== expectedNorm) {
+                throw new Error('输入框内容与待发送正文不符，请手动检查草稿。');
+            }
+            const buttons = [...composerOf(editor).querySelectorAll(sendSelector)].filter(visible);
+            const send = buttons[0];
+            if (buttons.length === 1 && !send.disabled && send.getAttribute('aria-disabled') !== 'true') {
+                if (skipReview && !await storedAutoSend()) throw new Error('自动发送已关闭，请重新发起任务。');
+                if (currentComposer(req) !== editor || normalize(draft(editor)) !== expectedNorm ||
+                    !visible(send) || send.disabled || send.getAttribute('aria-disabled') === 'true') {
+                    throw new Error('输入框内容或发送按钮已变更，请手动检查草稿。');
+                }
+                send.click();
+                sent = true;
+                break;
+            }
+        }
+        if (!sent) throw new Error('Gemini 发送按钮不可用，请手动检查草稿。');
+
+        const deadline = Date.now() + 240000;
+        const startDeadline = Date.now() + 60000;
+        let allocatedUrl = '';
+        let lastText = '';
+        let stable = 0;
+        while (Date.now() < deadline) {
+            await sleep(750);
+            assertContext(req, false);
+            const userTurns = queries();
+            const userTurn = userTurns[priorQueries];
+            const displayedQuery = userTurn?.querySelector('.query-text, .query-content') || userTurn;
+            const matched = !!displayedQuery && matchesPrompt(displayedQuery.innerText, req.prompt);
+            if (allocatedUrl && allocatedUrl !== location.href) throw new Error('等待确认新会话期间页面再次改变。');
+            if (location.href !== req.url) {
+                if (!isNewChatUrl(req.url) || isNewChatUrl(location.href) || accountSlot(req.url) !== accountSlot(location.href) ||
+                    priorQueries || priorResponses || userTurns.length > 1) throw new Error('等待答复时会话已改变。');
+                allocatedUrl = location.href;
+                if (!matched) {
+                    if (Date.now() >= startDeadline) throw new Error('无法确认新会话的第一条用户消息。');
+                    continue;
+                }
+                req.url = allocatedUrl;
+            }
+            if (userTurns.length > priorQueries + 1) throw new Error('Gemini 对话内出现其他消息，已停止读取。');
+            const turns = responses();
+            if (turns.length > priorResponses + 1) throw new Error('同一对话中出现多条回复，无法匹配。');
+            const streaming = !!visibleElement(stopSelector);
+            const turn = turns[priorResponses];
+            if (!turn || !matched) {
+                if (Date.now() >= startDeadline) throw new Error('未能确认当前请求对应的 Gemini 新回复。');
+                continue;
+            }
+            if ([...turn.querySelectorAll(errorSelector)].some(visible)) throw new Error('Gemini 报告生成出错，已放弃答复。');
+            const text = cleanResponse(turn);
+            const finished = !streaming && [...turn.querySelectorAll(completedSelector)].some(el =>
+                visible(el) && !el.closest('pre, code, code-block, .code-block'));
+            if (finished && text && text === lastText) {
+                if (++stable >= 4) return text;
+            } else {
+                stable = 0;
+            }
+            lastText = text;
+        }
+        throw new Error('Gemini 回复超时，无法确认完整答复。');
+    }
+
+    function finish(req, payload) {
+        if (pending !== req) return;
+        clearTimeout(req.timer);
+        pending = null;
+        if (socket === req.socket && socket.readyState === WebSocket.OPEN) {
+            let message = JSON.stringify({id: req.id, ...payload});
+            if (new TextEncoder().encode(message).length > 256 * 1024) {
+                message = JSON.stringify({id: req.id, error: 'Gemini 回复超出桥接长度限制。'});
+            }
+            socket.send(message);
+            connected();
+        }
+    }
+
+    function runRequest(req, skipReview) {
+        if (req.working) return;
+        req.working = true;
+        clearTimeout(req.timer);
+        show(skipReview ? '自动处理 Gemini 任务中' : '正在处理 Gemini 任务', '#2b426c');
+        execute(req, skipReview).then(
+            reply => finish(req, {reply}),
+            err => finish(req, {error: err.message || '网页任务失败。'})
+        );
+    }
+
+    function connect() {
+        if (!isChat()) { show('请先打开 Gemini 对话，再点击连接'); return; }
+        if (typeof AGY_BRIDGE_PAIRING !== 'string' || !/^[0-9a-f]{64}$/.test(AGY_BRIDGE_PAIRING)) {
+            show('缺少配对设置，请加载安装脚本生成的扩展');
+            return;
+        }
+        const client = new WebSocket('ws://127.0.0.1:24651/bridge', 'agy.v1');
+        socket = client;
+        show('正在连接 Antigravity', '#695100');
+        const encoder = new TextEncoder();
+        const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+        let key, nonce, pairingState = 'awaiting-server';
+        let pairingTimeout = setTimeout(() => client.close(), 60000);
+        client.onopen = async () => {
+            clearTimeout(pairingTimeout);
+            pairingTimeout = setTimeout(() => client.close(), 5000);
+            try {
+                if (socket !== client || client.protocol !== 'agy.v1') throw new Error();
+                nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+                key = await crypto.subtle.importKey('raw', encoder.encode(AGY_BRIDGE_PAIRING), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign', 'verify']);
+                const proof = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('client:' + nonce)));
+                if (socket === client && client.readyState === WebSocket.OPEN) client.send(JSON.stringify({type: 'hello', nonce, proof}));
+            } catch { client.close(); }
+        };
+        client.onclose = () => {
+            clearTimeout(pairingTimeout);
+            if (socket !== client) return;
+            socket = null;
+            if (pending) clearTimeout(pending.timer);
+            pending = null;
+            show('连接已断开 · 点击重新连接');
+        };
+        let receiveQueue = Promise.resolve();
+        client.onmessage = event => {
+            receiveQueue = receiveQueue.then(() => receive(event)).catch(() => client.close());
+        };
+        async function receive(event) {
+            if (socket !== client) return;
+            if (typeof event.data !== 'string' || event.data.length > 128000) { client.close(); return; }
+            let msg;
+            try { msg = JSON.parse(event.data); } catch { return; }
+            if (pairingState === 'awaiting-server') {
+                if (!key || msg?.type !== 'paired' ||
+                    typeof msg.proof !== 'string' || !/^[a-f0-9]{64}$/.test(msg.proof) ||
+                    typeof msg.challenge !== 'string' || !/^[a-f0-9]{64}$/.test(msg.challenge)) { client.close(); return; }
+                const signature = Uint8Array.from(msg.proof.match(/../g), byte => parseInt(byte, 16));
+                if (!await crypto.subtle.verify('HMAC', key, signature, encoder.encode('server:' + nonce + ':' + msg.challenge))) {
+                    client.close();
+                    return;
+                }
+                const proof = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('confirm:' + nonce + ':' + msg.challenge)));
+                if (socket !== client || client.readyState !== WebSocket.OPEN) return;
+                pairingState = 'awaiting-ready';
+                client.send(JSON.stringify({type: 'confirm', proof}));
+                return;
+            }
+            if (pairingState === 'awaiting-ready') {
+                if (msg?.type !== 'ready') { client.close(); return; }
+                pairingState = 'ready';
+                clearTimeout(pairingTimeout);
+                connected();
+                return;
+            }
+            if (!msg || typeof msg !== 'object' || typeof msg.id !== 'string' || !msg.id || msg.id.length > 128) return;
+            if (msg.type !== 'prompt' || typeof msg.prompt !== 'string' || !msg.prompt.trim() ||
+                msg.prompt.length > 20000 || pending || !isChat()) {
+                client.send(JSON.stringify({id: msg.id, error: '任务无效、超出长度限制，或当前会话正忙。'}));
+                return;
+            }
+            const req = {id: msg.id, socket: client, prompt: msg.prompt, url: location.href, account: currentAccount(), expiresAt: Date.now() + 120000, working: false};
+            const dispatchAutomatically = await storedAutoSend();
+            if (socket !== client || client.readyState !== WebSocket.OPEN) return;
+            pending = req;
+            if (dispatchAutomatically) {
+                runRequest(req, true);
+            } else {
+                req.timer = setTimeout(() => finish(req, {error: '等待用户审阅超时。'}), 120000);
+                show('审阅待发送内容 · Antigravity', '#764d00');
+            }
+        }
+    }
+
+    window.addEventListener('pagehide', () => {
+        if (socket) {
+            try { socket.close(1000, 'Page unloading'); } catch {}
+        }
+    });
+
+    document.addEventListener('click', event => {
+        if (event.isTrusted && pending?.working && event.composedPath().some(node => node?.matches?.(stopSelector))) {
+            pending.stopped = true;
+        }
+    }, true);
+
+    modeBtn.addEventListener('click', async event => {
+        if (!event.isTrusted || modeBtn.disabled) return;
+        modeBtn.disabled = true;
+        try {
+            const next = !autoSend;
+            await chrome.storage.local.set({[STORAGE_KEY]: next});
+            autoSend = next;
+        } catch {
+            autoSend = await storedAutoSend();
+            modeBtn.title = '保存模式失败，请重新加载扩展后再试。';
+        } finally {
+            renderMode();
+            modeBtn.disabled = false;
+        }
+    });
+
+    status.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        if (pending) {
+            runRequest(pending, false);
+        } else if (socket) {
+            socket.close(1000, 'User disconnected');
+        } else {
+            connect();
+        }
+    });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'local' && STORAGE_KEY in changes) {
+            autoSend = changes[STORAGE_KEY].newValue === true;
+            renderMode();
+        }
+    });
+    renderMode();
+    storedAutoSend().then(mode => {
+        autoSend = mode;
+        renderMode();
+        modeBtn.disabled = false;
+    });
+    idle();
+})();

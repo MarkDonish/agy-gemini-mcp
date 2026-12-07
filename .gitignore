@@ -1,0 +1,14 @@
+.DS_Store
+node_modules/
+*.log
+.env
+.env.*
+.npmrc
+.gemini/
+pairing/
+pairing.js
+AntigravityGeminiBridge/
+AntigravityGeminiBridgeBrowser/
+.gemini-web-bridge.*/
+mcp_config.json
+*.command

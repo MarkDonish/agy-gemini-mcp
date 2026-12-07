@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Antigravity · Gemini Web Bridge",
+  "version": "2.3.0",
+  "description": "连接 Antigravity 与网页版 Gemini，支持逐次审阅和自动发送。 Connect Antigravity to web Gemini.",
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["pairing.js", "content.js"],
+      "world": "ISOLATED"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

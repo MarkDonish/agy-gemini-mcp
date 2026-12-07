@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "__NODE_BIN__",
+      "args": ["__HOST_BRIDGE__", "24651", "__LOCAL_IMAGE_ID__"],
+      "env": {
+        "DOCKER_BIN": "__DOCKER_BIN__"
+      },
+      "timeoutSeconds": 660
+    }
+  }
+}
