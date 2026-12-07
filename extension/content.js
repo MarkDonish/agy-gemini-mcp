@@ -5,7 +5,7 @@
     'use strict';
 
     const editorSelector = 'div.ql-editor[contenteditable="true"], div[contenteditable="true"][role="textbox"]';
-    const sendSelector = 'button.send-button, button[data-test-id="send-button"], button[aria-label="Send" i], button[aria-label="Send message" i], button[aria-label="Submit" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="發送"], button[aria-label="傳送訊息"]';
+    const sendSelector = 'button.send-button, button[data-test-id="send-button"], button[aria-label="Send" i], button[aria-label="Send message" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="發送"], button[aria-label="傳送訊息"]';
     const stopSelector = 'button.stop-button, button[aria-label*="Stop" i], button[aria-label*="停止"]';
     const accountSelector = '[aria-label*="Google Account" i], [aria-label*="Google 帐号"], [aria-label*="Google 账号"], [aria-label*="Google 帳戶"]';
     const attachmentSelector = 'file-preview, uploader-file-preview, attachment-preview, .attachment-chip, .file-preview, .upload-preview, [data-test-id*="file-preview"], [aria-label*="Remove file" i], [aria-label*="Remove attachment" i], [aria-label*="移除文件"], [aria-label*="移除附件"]';
@@ -149,6 +149,13 @@
     }
 
     const normalize = text => text.replace(/\s+/g, ' ').trim();
+    const normalizeDraft = text => text
+        .replace(/\r\n?/g, '\n')
+        .replace(/\u00a0/g, ' ')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/[ \t]*\n[ \t]*/g, '\n')
+        .replace(/\n{2,}/g, '\n')
+        .trim();
     const draft = editor => editor.innerText.replace(/\r\n?/g, '\n').replace(/\n$/, '');
     const responses = () => {
         const turns = [...document.querySelectorAll('model-response')];
@@ -159,11 +166,14 @@
         const body = turn.matches('message-content') ? turn : turn.querySelector('message-content, .model-response-text');
         return body?.innerText.trim() || '';
     }
+    function stripLeadingSpeakerPrefix(text) {
+        return text.replace(/^(?:you\s+said|你说|你說)\s*[:：]?\s*/i, '');
+    }
     function matchesPrompt(displayedText, expectedPrompt) {
-        const got = normalize(displayedText || '');
+        const got = stripLeadingSpeakerPrefix(normalize(displayedText || ''));
         const want = normalize(expectedPrompt || '');
         if (!got || !want) return false;
-        if (got === want || got.includes(want)) return true;
+        if (got === want) return true;
         // Handle collapsed long user prompts (e.g. "Show more") by matching a substantial prefix.
         if (want.length > 120 && got.length >= 80 && want.startsWith(got.slice(0, 80))) return true;
         return false;
@@ -181,17 +191,17 @@
         putText(editor, req.prompt);
 
         let sent = false;
-        const expectedNorm = normalize(req.prompt);
+        const expectedDraft = normalizeDraft(req.prompt);
         for (let i = 0; i < 20; i++) {
             await sleep(250);
-            if (currentComposer(req) !== editor || normalize(draft(editor)) !== expectedNorm) {
+            if (currentComposer(req) !== editor || normalizeDraft(draft(editor)) !== expectedDraft) {
                 throw new Error('输入框内容与待发送正文不符，请手动检查草稿。');
             }
             const buttons = [...composerOf(editor).querySelectorAll(sendSelector)].filter(visible);
             const send = buttons[0];
             if (buttons.length === 1 && !send.disabled && send.getAttribute('aria-disabled') !== 'true') {
                 if (skipReview && !await storedAutoSend()) throw new Error('自动发送已关闭，请重新发起任务。');
-                if (currentComposer(req) !== editor || normalize(draft(editor)) !== expectedNorm ||
+                if (currentComposer(req) !== editor || normalizeDraft(draft(editor)) !== expectedDraft ||
                     !visible(send) || send.disabled || send.getAttribute('aria-disabled') === 'true') {
                     throw new Error('输入框内容或发送按钮已变更，请手动检查草稿。');
                 }
@@ -360,6 +370,12 @@
             try { socket.close(1000, 'Page unloading'); } catch {}
         }
     });
+
+    setInterval(() => {
+        if (socket && !pending && !isChat()) {
+            try { socket.close(1000, 'Left chat'); } catch {}
+        }
+    }, 2000);
 
     document.addEventListener('click', event => {
         if (event.isTrusted && pending?.working && event.composedPath().some(node => node?.matches?.(stopSelector))) {

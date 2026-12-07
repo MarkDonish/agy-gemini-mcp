@@ -99,13 +99,21 @@ function startBridge(docker, port, image) {
         socket.once("data", () => socket.setTimeout(15 * 60_000));
         const relay = spawn(docker, ["--context", CONTEXT, "exec", "-i", name, "node", "-e", relayCode],
             { stdio: ["pipe", "pipe", "ignore"] });
+        let relayKillTimer = null;
         relay.once("error", () => socket.destroy());
-        relay.once("close", () => socket.destroy());
+        relay.once("close", () => {
+            if (relayKillTimer) clearTimeout(relayKillTimer);
+            socket.destroy();
+        });
         relay.stdin.on("error", () => socket.destroy());
         relay.stdout.on("error", () => socket.destroy());
         socket.once("close", () => {
             sockets.delete(socket);
             relay.stdin.end();
+            relayKillTimer = setTimeout(() => {
+                if (relay.exitCode === null) relay.kill("SIGTERM");
+            }, 1000);
+            relayKillTimer.unref();
         });
         socket.pipe(relay.stdin);
         relay.stdout.pipe(socket);
@@ -119,6 +127,10 @@ function startBridge(docker, port, image) {
         if (main) {
             process.stdin.unpipe(main.stdin);
             main.stdin.end();
+            const mainKillTimer = setTimeout(() => {
+                if (main.exitCode === null) main.kill("SIGTERM");
+            }, 2000);
+            mainKillTimer.unref();
         }
         process.stdin.destroy();
     }
