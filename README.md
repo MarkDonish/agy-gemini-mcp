@@ -1,24 +1,46 @@
 # agy-gemini MCP
 
-在 **Antigravity App** 或支持同一插件发现机制的 **Antigravity Prism** 中输入 `/gemini <任务>`，通过隔离的 MCP 把指定任务交给 Chrome 中已登录的网页版 Gemini，再把本轮回复带回 Antigravity。适合咨询、方案复核和第二意见，默认每条发送前都由你审阅。
+在 **Antigravity App** 或支持同一插件发现机制的 **Antigravity Prism** 中，只需输入 **`/gemini <你的任务>`**，即可通过隔离 MCP 自动整理去敏上下文、调度 Chrome 中已登录的网页版 Gemini 完成思考并将结果带回 Antigravity。默认使用 **Gemini 4 Neon · xHigh**，并支持逐次审阅或一键切换自动发送。
+
+## 触发方式与用法（`/gemini`）
+
+1. **显式触发命令**：在任意会话中输入 **`/gemini <任务>`**（也支持插件完整命名空间 **`/gemini-web-bridge:gemini <任务>`**）。技能默认启用 `disable-model-invocation: true`，**不会**在未输入 `/gemini` 时由模型自行调用或静默外发对话上下文。
+2. **模型与推理强度调度（3 级优先级）**：
+   1. **单次指令显式指定**（最高优先）：在 `/gemini` 中指定模型或推理强度时，仅对本次任务生效。
+   2. **Chrome 扩展展开页偏好**：点击浏览器工具栏扩展图标即可随时修改默认模型、Thinking level 与审阅/自动发送模式，弹窗内附有离线 **「快速上手教程」** 入口。
+   3. **出厂默认设置**：未修改时自动切换网页版到 **Gemini 4 Neon**，并将 Thinking level 选到账号可用的**最高档**（**xHigh**，当前对应 `High · Extra thorough`）。
+3. **常用触发示例**：
+
+   ```text
+   # 1. 不指定模型和推理强度 → 走扩展弹窗配置（出厂默认 Neon · xHigh 深度分析）
+   /gemini 帮我审查这段状态机设计有没有并发竞态风险
+
+   # 2. 单次指定轻量化模型与低推理档位 → 几秒内快速返回
+   /gemini 用 4 Hydrogen 低推理强度快速对比 HTTP/2 和 HTTP/3 的多路复用
+
+   # 3. 保持网页当前已手动选择的模型与档位（适合不含 4 Neon 的账号）
+   /gemini 保持当前网页模型（current），帮我润色这段英文摘要
+   ```
+
+4. **审阅模式 vs 自动发送**：默认每次发送前在 Gemini 页弹出琥珀色 **「审阅待发送内容 · Antigravity」** 供人工确认；在扩展弹窗或 Gemini 页顶部切换到 **「自动发送：开」** 后，`/gemini` 任务会直接自动切模型、提交并回传结果。
 
 ## 安全架构
 
 ```text
 Antigravity App / Prism ── MCP stdio ── 本机代理 ── 隔离容器
-                                         ↕
-                                  127.0.0.1:24651
-                                         ↕
-                                  Chrome 扩展 → Gemini
+  (并发会话经 0600 IPC 复用同一容器)         ↕
+                                    127.0.0.1:24651
+                                           ↕
+                                    Chrome 扩展 → Gemini
 ```
 
-| 项目 | 上游 v2.2.1 | Gemini Web Bridge |
+| 项目 | 上游 v2.2.1 | agy-gemini MCP（本仓库） |
 | --- | --- | --- |
-| MCP 执行 | 在宿主 Node.js 进程中运行 | Docker `--network none`、`--read-only`、非 root、移除 Linux capabilities。宿主代理经 Docker stdio 转发，容器无端口发布 |
-| 网页配对 | 本机 WebSocket 和多站点 Origin 白名单 | 仅 Gemini Origin，固定路径和子协议。双方使用独立随机数和 HMAC-SHA-256 验证配对，同一时刻只连接一个标签页 |
-| Agent 规则 | 启动时写入 `~/.gemini/GEMINI.md` | 通过插件和显式调用的 `/gemini` 技能接入。`~/.gemini/GEMINI.md` 保持原状 |
-| 主机文件 | 扫描工作区上下文和记忆，并接受文件路径 | 主机文件扫描为零。容器仅挂载配对文件和公开样例 `hello.txt`，均为只读。工具只接受任务文本和可选的样例名 |
-| 发送方式 | 网页扩展自动提交任务 | 默认逐次审阅，允许在 Gemini 页切换自动发送。偏好保存于扩展独立的 `chrome.storage.local` |
+| MCP 执行 | 在宿主 Node.js 进程中运行 | Docker `--network none`、`--read-only`、非 root、移除 Linux capabilities。多会话通过 `gwb-ipc-v1` HMAC 认证的 `0600` 本地 Unix IPC 共享同一隔离容器，容器无端口发布 |
+| 网页配对 | 本机 WebSocket 和多站点 Origin 白名单 | 仅 Gemini Origin，固定路径与子协议。双向随机数 HMAC-SHA-256 握手后，所有帧均使用会话派生双向密钥与 `seq` 逐帧签名防篡改，单次只连一个标签页 |
+| Agent 规则 | 启动时写入 `~/.gemini/GEMINI.md` | 通过插件与显式调用的 `/gemini`（`disable-model-invocation: true`）接入，不修改 `~/.gemini/GEMINI.md` |
+| 主机文件 | 扫描工作区上下文和记忆，并接受文件路径 | 主机文件扫描为零。容器仅只读挂载配对文件与公开样例 `hello.txt`，工具严格校验任务文本、白名单模型/档位参数 |
+| 发送方式 | 网页扩展自动提交任务 | 默认逐次审阅，扩展弹窗支持自选模型（默认 `Neon`）、推理强度（默认 `xHigh`）、内置教程及审阅/自动发送实时切换 |
 
 HMAC 配对用于验证本机连接双方的身份。网页版 Gemini 接收已发送的任务文本，按当前登录账号处理。浏览器扩展只在 `gemini.google.com` 生效。安装时 Docker 会取得构建依赖，运行时容器只保有自身回环网络。
 
@@ -91,9 +113,9 @@ node tests/smoke.cjs --docker-image sha256:…
 
 ## English summary
 
-Gemini Web Bridge sends explicit `/gemini` requests from Antigravity App or compatible Prism builds to web Gemini in a dedicated Chrome window. It uses a read-only, network-isolated MCP container, a loopback relay, and mutual HMAC pairing. Review is the default. Auto-send is an opt-in preference saved in the extension.
+**agy-gemini MCP (Gemini Web Bridge)** lets you explicitly dispatch tasks to web Gemini in a dedicated Chrome window via **`/gemini <task>`** (or **`/gemini-web-bridge:gemini <task>`**) inside Antigravity App or compatible Prism builds. With `disable-model-invocation: true`, prompts are only sent when you explicitly trigger `/gemini`. It runs the MCP server in a read-only, network-isolated Docker container (`--network none`), relays traffic over mutual-HMAC WebSocket framing with per-frame `seq` signatures, and shares the container cleanly across concurrent Antigravity/`agy` sessions via `0600` HMAC-authenticated local IPC.
 
-**Extension popup, Quick Start & model defaults:** Click the Chrome toolbar extension icon to open the settings popup and built-in **Quick Start** guide. Users can customize their default model, Thinking level, and review/auto-send toggle directly in the popup (factory default: **Gemini 4 Neon · xHigh**, which picks the highest available Thinking level such as `High`). Any model or reasoning intensity explicitly specified in `/gemini` (e.g. `4 Hydrogen`, `Auto`, `low`/`medium`/`high`/`xhigh`, or `current`) overrides the popup default for that request.
+**How `/gemini` triggering & model defaults work:** Click the Chrome toolbar extension icon to open the settings popup and built-in **Quick Start** guide. Priority order: (1) any per-task model/reasoning explicitly mentioned in `/gemini <task>` (e.g., `/gemini using 4 Hydrogen with low reasoning...` or `model="current"` to keep the active tab model), (2) the popup preference saved in `chrome.storage.local`, and (3) factory default **Gemini 4 Neon · xHigh** (selecting the highest available Thinking level such as `High`). Review-before-send is the default; auto-send can be toggled in the popup or on the Gemini page bar.
 
 On macOS, start Docker Desktop and run `./scripts/install.sh --dry-run` followed by `./scripts/install.sh`. Open **Open Gemini Web Bridge.command** from the installed folder above, load its `extension` folder as an unpacked Chrome extension, enable the Antigravity plugin, and click **连接到 Antigravity** in the Gemini tab. Invoke `/gemini <task>` in Antigravity. Use `./scripts/uninstall.sh` to remove the managed installation.
 
