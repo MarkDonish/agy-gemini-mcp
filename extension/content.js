@@ -210,38 +210,62 @@
         return tokens.length > 0 && tokens.every(tok => hay.includes(tok));
     }
 
-    async function openModeMenu(req) {
+    async function openModeMenu(req, editor = null) {
         assertContext(req);
-        let menu = visibleElement(modeMenuSelector);
+        const findMenu = () => {
+            const direct = visibleElement(modeMenuSelector);
+            if (direct) return direct;
+            return [...document.querySelectorAll('gem-menu[role="menu"], [role="menu"]')]
+                .find(m => visible(m) && m.querySelector('[data-test-id^="bard-mode-option-"]')) || null;
+        };
+        let menu = findMenu();
         if (menu) return menu;
-        const trigger = visibleElement(modeTriggerSelector);
-        if (!trigger) throw new Error('未找到 Gemini 模型选择器，请确认处于对话页或改用 model="current"。');
-        trigger.click();
-        for (let i = 0; i < 20; i++) {
-            await sleep(100);
-            assertContext(req);
-            menu = visibleElement(modeMenuSelector);
-            if (menu) return menu;
+        const triggers = [];
+        const composer = editor && composerOf(editor);
+        if (composer) {
+            for (const btn of composer.querySelectorAll(modeTriggerSelector)) {
+                if (visible(btn)) triggers.push(btn);
+            }
+        }
+        for (const btn of document.querySelectorAll(modeTriggerSelector)) {
+            if (visible(btn) && !triggers.includes(btn)) triggers.push(btn);
+        }
+        if (!triggers.length) throw new Error('未找到 Gemini 模型选择器，请确认处于对话页或改用 model="current"。');
+        for (const trigger of triggers) {
+            trigger.click();
+            for (let i = 0; i < 12; i++) {
+                await sleep(100);
+                assertContext(req);
+                menu = findMenu();
+                if (menu) return menu;
+            }
         }
         throw new Error('无法展开 Gemini 模型选择菜单。');
     }
 
     async function closeModeMenu() {
-        if (!visibleElement(modeMenuSelector)) return;
+        const hasOpenMenu = () => !!visibleElement(modeMenuSelector) ||
+            [...document.querySelectorAll('gem-menu[role="menu"]')].some(visible);
+        if (!hasOpenMenu()) return;
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
-        await sleep(150);
-        if (visibleElement(modeMenuSelector)) {
+        await sleep(180);
+        if (hasOpenMenu()) {
+            document.body.click();
+            await sleep(150);
+        }
+        if (hasOpenMenu()) {
             visibleElement(modeTriggerSelector)?.click();
             await sleep(150);
         }
     }
 
-    async function ensureModelAndReasoning(req) {
+    async function ensureModelAndReasoning(req, editor = null) {
         const wantModel = (req.model || DEFAULT_MODEL).trim();
         const wantReasoning = (req.reasoning || DEFAULT_REASONING).trim().toLowerCase();
         if (wantModel.toLowerCase() === 'current' && wantReasoning === 'current') return;
 
-        let menu = await openModeMenu(req);
+        let menu = await openModeMenu(req, editor);
+        let activeModelText = '';
         if (wantModel.toLowerCase() !== 'current') {
             const modelItems = [...menu.querySelectorAll('gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"]')].filter(visible);
             const match = modelItems.find(el => matchesModelOption(el, wantModel));
@@ -253,41 +277,57 @@
                 await closeModeMenu();
                 throw new Error('当前 Gemini 账号未解锁模型「' + wantModel + '」，请改用其他模型或 model="current"。');
             }
+            activeModelText = normalize(match.innerText || match.textContent || '');
             if (!isSelectedItem(match)) {
                 match.click();
-                await sleep(400);
+                await sleep(450);
                 assertContext(req);
             }
+        } else {
+            const selectedModel = [...menu.querySelectorAll('gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"]')]
+                .find(el => visible(el) && isSelectedItem(el));
+            activeModelText = normalize(selectedModel?.innerText || selectedModel?.textContent || '');
         }
 
         if (wantReasoning !== 'current') {
-            menu = await openModeMenu(req);
-            const accordion = [...menu.querySelectorAll('gem-menu-item[role="menuitem"].expandable, gem-menu-item.expandable')]
+            menu = await openModeMenu(req, editor);
+            // Matches both wide-viewport flyout submenu ("Thinking level ▸") and narrow-viewport accordion ("Thinking level ⌄").
+            const thinkingItem = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')]
                 .find(el => visible(el) && /thinking\s*level|思考|推理/i.test(normalize(el.innerText || el.textContent || '')));
-            if (!accordion) {
+            const isAutoModel = /^auto\b/i.test(activeModelText);
+            if (!thinkingItem) {
                 await closeModeMenu();
-                if (req.reasoningExplicit) throw new Error('当前所选模型不提供 Thinking level 推理强度调节。');
-                return;
+                if (isAutoModel && !req.reasoningExplicit) return;
+                throw new Error('未找到「Thinking level」推理强度菜单，无法设置推理强度。');
             }
-            const getLevelItems = m => [...m.querySelectorAll('gem-menu-item[role="menuitemradio"]')]
+            // In wide viewport, Low/Medium/High render inside a separate flyout gem-menu; in narrow viewport, inline inside gem-mode-menu.
+            const getLevelItems = () => [...document.querySelectorAll('gem-menu[role="menu"] gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"]')]
                 .filter(el => visible(el) && !(el.getAttribute('data-test-id') || '').startsWith('bard-mode-option-'));
-            let levels = getLevelItems(menu);
+            let levels = getLevelItems();
             if (!levels.length) {
-                const clickTarget = accordion.querySelector('gem-menu-item-content, .label-container, .label') || accordion;
+                const clickTarget = thinkingItem.querySelector('gem-menu-item-content, .label-container, .label') || thinkingItem;
+                for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
+                    thinkingItem.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+                    clickTarget.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+                }
                 clickTarget.click();
-                for (let i = 0; i < 15; i++) {
+                for (let i = 0; i < 20; i++) {
                     await sleep(100);
                     assertContext(req);
-                    menu = visibleElement(modeMenuSelector) || menu;
-                    levels = getLevelItems(menu);
+                    levels = getLevelItems();
                     if (levels.length) break;
+                    if (i === 5) thinkingItem.click();
+                    if (i === 10) {
+                        for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
+                            thinkingItem.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+                        }
+                    }
                 }
             }
             const unlocked = levels.filter(el => !isLockedItem(el));
             if (!unlocked.length) {
                 await closeModeMenu();
-                if (req.reasoningExplicit) throw new Error('未能读取到可用的推理强度档位。');
-                return;
+                throw new Error('未能展开「Thinking level」推理强度档位列表。');
             }
             let chosen = null;
             if (wantReasoning === 'max') {
@@ -305,7 +345,7 @@
             }
             if (!isSelectedItem(chosen)) {
                 chosen.click();
-                await sleep(350);
+                await sleep(400);
                 assertContext(req);
             }
         }
@@ -321,7 +361,7 @@
             editor = currentComposer(req);
             if (editor.innerText.trim()) throw new Error('输入框或草稿已变更。');
         }
-        await ensureModelAndReasoning(req);
+        await ensureModelAndReasoning(req, editor);
         editor = currentComposer(req);
         if (editor.innerText.trim()) throw new Error('切换模型后输入框出现意外内容，请手动检查。');
         const priorQueries = queries().length;
