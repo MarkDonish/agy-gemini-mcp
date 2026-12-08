@@ -253,6 +253,39 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         assert.deepEqual(await customResponse, { content: [{ type: "text", text: "Custom model response." }] });
     });
 
+    if (image) {
+        await t.test("Concurrent secondary Antigravity client shares the same bridge without EADDRINUSE", async () => {
+            const host = path.join(directory, "host-bridge.cjs");
+            const second = spawn(process.execPath, [host, PORT, image], { stdio: ["pipe", "pipe", "inherit"] });
+            second.stdin.on("error", () => {});
+            try {
+                const secondClient = mcpClient(second);
+                const init2 = await secondClient.request("initialize", {
+                    protocolVersion: "2025-11-25",
+                    capabilities: {},
+                    clientInfo: { name: "secondary-smoke", version: "1.0.0" }
+                });
+                assert.equal(init2.serverInfo.name, "gemini-web-bridge");
+                secondClient.notify("notifications/initialized");
+                assert.deepEqual((await secondClient.request("tools/list")).tools.map(tool => tool.name), [TOOL]);
+                const prompt2 = read(browser);
+                const resp2 = secondClient.request("tools/call", {
+                    name: TOOL,
+                    arguments: { task: "Secondary client question" }
+                });
+                const req2 = await prompt2;
+                assert.equal(req2.prompt, "Secondary client question");
+                send(browser, { id: req2.id, reply: "Secondary reply." });
+                assert.deepEqual(await resp2, { content: [{ type: "text", text: "Secondary reply." }] });
+            } finally {
+                const closed2 = second.exitCode === null ? next(second, "close") : Promise.resolve([second.exitCode]);
+                second.stdin.end();
+                const [status2] = await closed2;
+                assert.equal(status2, 0);
+            }
+        });
+    }
+
     await t.test("Disconnect aborts the request and a used nonce is rejected", async () => {
         const prompt = read(browser);
         const response = call({ task: "Disconnect check" });
