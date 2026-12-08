@@ -312,7 +312,7 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
 
     let browser;
     const replayNonce = randomBytes(32).toString("hex");
-    await t.test("Mutual HMAC, confirmation, directional session keys and one paired tab", async () => {
+    await t.test("Mutual HMAC, confirmation, and directional session keys", async () => {
         // Explicit nonce check so we can assert replay rejection later
         const ws = connect();
         await next(ws, "open");
@@ -331,7 +331,6 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         assert.equal(readyFrame.seq, ++s2cSeq);
         assert.equal(readyFrame.mac, frameHmac(s2cKey, `${readyFrame.seq}:${readyFrame.payload}`));
         assert.deepEqual(JSON.parse(readyFrame.payload), { type: "ready" });
-        await assert.rejects(next(connect(), "open"), /Unexpected server response: 401/);
         browser = {
             ws,
             async readFrame() {
@@ -352,7 +351,7 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         };
     });
 
-    await t.test("File allowlist, model/reasoning validation and request-scoped cancellation", async () => {
+    await t.test("File allowlist, model/reasoning validation, queuing and request-scoped cancellation", async () => {
         for (const filePaths of [["../hello.txt"], ["/etc/passwd"], ["hello.txt", "hello.txt"]]) {
             toolError(await call({ task: "Sample question", filePaths }), /Only the optional public sample/);
         }
@@ -376,32 +375,81 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         assert.equal(request.modelExplicit, false);
         assert.equal(request.reasoningExplicit, false);
         assert.equal(request.prompt, "Sample question\n\n--- hello.txt ---\n" + fs.readFileSync(SAMPLE, "utf8"));
-        toolError(await call({ task: "Concurrent question" }), /already waiting/);
+
+        // Second request while only 1 tab is connected queues cleanly instead of failing.
+        const queuedP = call({ task: "Queued follow-up" });
+        const nextPromptP = browser.readFrame();
         browser.sendFrame({ id: "unrelated", reply: "ignored" });
         browser.sendFrame({ id: request.id, reply: "Synthetic Gemini response." });
         assert.deepEqual(await responseP, { content: [{ type: "text", text: "Synthetic Gemini response." }] });
+        const queuedReq = await nextPromptP;
+        assert.equal(queuedReq.prompt, "Queued follow-up");
+        browser.sendFrame({ id: queuedReq.id, reply: "Queued Gemini response." });
+        assert.deepEqual(await queuedP, { content: [{ type: "text", text: "Queued Gemini response." }] });
 
-        // Request-scoped cancellation sends authenticated cancel frame without closing the WebSocket.
+        // Request-scoped cancellation reserves the tab until cancel ack / idle, then dispatches queued work.
         const cancelPromptP = browser.readFrame();
         const inFlight = client.callWithId({ task: "Cancellable question", model: "4 Hydrogen", reasoning: "low" });
         const cancelReq = await cancelPromptP;
         assert.equal(cancelReq.model, "4 Hydrogen");
         assert.equal(cancelReq.reasoning, "low");
+        const behindCancelP = call({ task: "Queued behind cancel" });
         const cancelFrameP = browser.readFrame();
         client.notify("notifications/cancelled", { requestId: inFlight.requestId, reason: "user stop" });
         const cancelFrame = await cancelFrameP;
         assert.deepEqual(cancelFrame, { type: "cancel", id: cancelReq.id });
         inFlight.cancelWait();
         await inFlight.promise;
+        // Tab stays held until browser confirms cancellation cleanup finished.
+        let dispatchedPrematurely = false;
+        const behindPromptP = browser.readFrame().then(f => { dispatchedPrematurely = true; return f; });
+        await new Promise(r => setTimeout(r, 80));
+        assert.equal(dispatchedPrematurely, false);
         browser.sendFrame({ id: cancelReq.id, cancelled: true });
         assert.equal(browser.ws.readyState, WebSocket.OPEN);
+        const behindReq = await behindPromptP;
+        assert.equal(behindReq.prompt, "Queued behind cancel");
+        browser.sendFrame({ id: behindReq.id, reply: "Still connected." });
+        assert.deepEqual(await behindCancelP, { content: [{ type: "text", text: "Still connected." }] });
 
-        // Next request still works on the same paired WebSocket.
-        const followPromptP = browser.readFrame();
-        const followP = call({ task: "After cancel question" });
-        const followReq = await followPromptP;
-        browser.sendFrame({ id: followReq.id, reply: "Still connected." });
-        assert.deepEqual(await followP, { content: [{ type: "text", text: "Still connected." }] });
+        // Submitted-cancel (busy: true) waits for explicit idle signal before accepting queued work.
+        const busyPromptP = browser.readFrame();
+        const busyCancel = client.callWithId({ task: "Submitted busy cancel" });
+        const busyReq = await busyPromptP;
+        const afterIdleP = call({ task: "After idle question" });
+        const busyCancelFrameP = browser.readFrame();
+        client.notify("notifications/cancelled", { requestId: busyCancel.requestId, reason: "abort streaming" });
+        assert.deepEqual(await busyCancelFrameP, { type: "cancel", id: busyReq.id });
+        busyCancel.cancelWait();
+        await busyCancel.promise;
+        let leakedBeforeIdle = false;
+        const afterIdlePromptP = browser.readFrame().then(f => { leakedBeforeIdle = true; return f; });
+        browser.sendFrame({ id: busyReq.id, cancelled: true, busy: true });
+        await new Promise(r => setTimeout(r, 80));
+        assert.equal(leakedBeforeIdle, false);
+        browser.sendFrame({ type: "idle" });
+        const afterIdleReq = await afterIdlePromptP;
+        assert.equal(afterIdleReq.prompt, "After idle question");
+        browser.sendFrame({ id: afterIdleReq.id, reply: "Resumed after idle." });
+        assert.deepEqual(await afterIdleP, { content: [{ type: "text", text: "Resumed after idle." }] });
+
+        // Queue capacity cap (MAX_QUEUED_REQUESTS = 16): 1 active + 16 queued rejects the 17th cleanly.
+        const capPromptP = browser.readFrame();
+        const capActiveP = call({ task: "Queue cap active" });
+        const capReq = await capPromptP;
+        const queuedSlots = [];
+        for (let i = 0; i < 16; i++) {
+            queuedSlots.push(client.callWithId({ task: "Queue slot " + i }));
+        }
+        await new Promise(r => setTimeout(r, 50));
+        toolError(await call({ task: "Overflow 17" }), /Too many requests are already queued/);
+        for (const q of queuedSlots) {
+            client.notify("notifications/cancelled", { requestId: q.requestId, reason: "cleanup queue" });
+            q.cancelWait();
+            await q.promise;
+        }
+        browser.sendFrame({ id: capReq.id, reply: "Queue cap cleared." });
+        assert.deepEqual(await capActiveP, { content: [{ type: "text", text: "Queue cap cleared." }] });
     });
 
     if (image) {
@@ -465,15 +513,82 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         });
     }
 
-    await t.test("Tampered frame MAC rejected, disconnect aborts request, and used nonce rejected", async () => {
-        const prompt = browser.readFrame();
-        const response = call({ task: "Tamper check" });
-        const req = await prompt;
-        const closed = next(browser.ws, "close");
-        browser.sendTamperedFrame({ id: req.id, reply: "Forged reply." });
-        assert.equal((await closed)[0], 1008);
-        toolError(await response, /tab disconnected/);
+    await t.test("Multi-tab parallelism, FIFO queue cancel, 4-tab cap (5th 1008), and tamper/disconnect isolation", async () => {
+        const browser2 = await pairAuthenticatedBrowser(connect, secret);
+        const browser3 = await pairAuthenticatedBrowser(connect, secret);
+        const browser4 = await pairAuthenticatedBrowser(connect, secret);
 
+        // 5th tab exceeds MAX_PAIRED_TABS = 4 and closes immediately with 1008.
+        const tab5 = connect();
+        const tab5Closed = next(tab5, "close");
+        await next(tab5, "open");
+        assert.equal((await tab5Closed)[0], 1008);
+
+        // Close tabs 3 & 4 cleanly and wait before testing 2-tab parallelism & queuing.
+        const c3 = next(browser3.ws, "close");
+        const c4 = next(browser4.ws, "close");
+        browser3.ws.close(1000, "done");
+        browser4.ws.close(1000, "done");
+        await Promise.all([c3, c4]);
+
+        // True 2-tab parallel dispatch + busy-queue FIFO + in-queue cancellation.
+        const f1P = browser.readFrame();
+        const f2P = browser2.readFrame();
+        const pA = call({ task: "Parallel A" });
+        const pB = call({ task: "Parallel B" });
+        const [f1, f2] = await Promise.all([f1P, f2P]);
+        const tabForReq = new Map([
+            [f1.prompt, { tab: browser, req: f1 }],
+            [f2.prompt, { tab: browser2, req: f2 }]
+        ]);
+        assert.equal(tabForReq.has("Parallel A"), true);
+        assert.equal(tabForReq.has("Parallel B"), true);
+
+        const slotA = tabForReq.get("Parallel A");
+        const slotB = tabForReq.get("Parallel B");
+        const queuedC = call({ task: "Queued C" });
+        const queuedD = client.callWithId({ task: "Queued D cancelled" });
+        await new Promise(r => setTimeout(r, 60));
+        client.notify("notifications/cancelled", { requestId: queuedD.requestId, reason: "drop queued" });
+        queuedD.cancelWait();
+        await queuedD.promise;
+
+        // Finish B first -> slotB immediately receives Queued C while slotA stays undisturbed.
+        const nextOnBP = slotB.tab.readFrame();
+        slotB.tab.sendFrame({ id: slotB.req.id, reply: "Reply B" });
+        assert.deepEqual(await pB, { content: [{ type: "text", text: "Reply B" }] });
+        const reqC = await nextOnBP;
+        assert.equal(reqC.prompt, "Queued C");
+        slotB.tab.sendFrame({ id: reqC.id, reply: "Reply C" });
+        assert.deepEqual(await queuedC, { content: [{ type: "text", text: "Reply C" }] });
+        slotA.tab.sendFrame({ id: slotA.req.id, reply: "Reply A" });
+        assert.deepEqual(await pA, { content: [{ type: "text", text: "Reply A" }] });
+
+        // Single-tab tampered MAC disconnects only Tab 1; Tab 2 continues serving normally.
+        const iso1P = browser.readFrame();
+        const iso2P = browser2.readFrame();
+        const r1 = call({ task: "Tamper Tab 1" });
+        const r2 = call({ task: "Keep Tab 2" });
+        const [req1, req2] = await Promise.all([iso1P, iso2P]);
+        const closed1 = next(browser.ws, "close");
+        browser.sendTamperedFrame({ id: req1.id, reply: "Forged reply." });
+        assert.equal((await closed1)[0], 1008);
+        toolError(await r1, /tab disconnected/);
+        browser2.sendFrame({ id: req2.id, reply: "Tab 2 survived." });
+        assert.deepEqual(await r2, { content: [{ type: "text", text: "Tab 2 survived." }] });
+
+        // Last remaining tab closing fails any remaining queued requests cleanly.
+        const lastP = browser2.readFrame();
+        const lastActive = call({ task: "Last active" });
+        await lastP;
+        const lastQueued = call({ task: "Last queued" });
+        const closed2 = next(browser2.ws, "close");
+        browser2.ws.close(1000, "closing last tab");
+        await closed2;
+        toolError(await lastActive, /tab disconnected/);
+        toolError(await lastQueued, /tab disconnected/);
+
+        // Replay nonce remains rejected.
         const replay = connect();
         await next(replay, "open");
         const replayClosed = next(replay, "close");

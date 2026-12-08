@@ -16,6 +16,12 @@ const PORT = Number(process.env.BRIDGE_PORT ?? 4545);
 const FILE_LIMIT = 16 * 1024;
 const TASK_LIMIT = 16_000;
 const PROMPT_LIMIT = 20_000;
+const MAX_PAIRED_TABS = 4;
+const MAX_QUEUED_REQUESTS = 16;
+const HEARTBEAT_MS = 25_000;
+const MAX_MISSED_PONGS = 2;
+const REQUEST_TIMEOUT_MS = 10 * 60_000;
+const CANCEL_ACK_TIMEOUT_MS = 5_000;
 const DEFAULT_MODEL = "Gemini 4 Neon";
 const DEFAULT_REASONING = "xhigh";
 const VALID_REASONING = new Set(["xhigh", "max", "high", "medium", "low", "current"]);
@@ -41,8 +47,8 @@ function sendAuth(socket, body, callback) {
     socket.send(JSON.stringify({ seq, payload, mac }), callback);
 }
 
-let browserSocket = null;
-let pending = null;
+const pairedTabs = new Map(); // WebSocket -> { socket, pending, cancellingId, cancelTimer, busyUntilIdle }
+const requestQueue = [];
 const usedNonces = new Set();
 const wss = new WebSocketServer({
     host: "127.0.0.1",
@@ -51,48 +57,156 @@ const wss = new WebSocketServer({
     perMessageDeflate: false,
     maxPayload: 256 * 1024,
     verifyClient: ({ origin, req }) => origin === "https://gemini.google.com" &&
-        req.url === "/bridge" && !browserSocket && wss.clients.size < 8 &&
+        req.url === "/bridge" && wss.clients.size < 16 &&
         req.headers["sec-websocket-protocol"] === "agy.v1"
 });
 
-function settleRequest(error, reply) {
-    if (!pending) return;
-    const { resolve, reject, timer, signal, onAbort } = pending;
-    pending = null;
-    clearTimeout(timer);
-    signal.removeEventListener("abort", onAbort);
-    if (error) reject(error);
-    else resolve(reply);
+function settleTabRequest(tab, error, reply) {
+    const current = tab?.pending;
+    if (!current) return false;
+    tab.pending = null;
+    clearTimeout(current.timer);
+    current.signal?.removeEventListener("abort", current.onAbort);
+    if (error) current.reject(error);
+    else current.resolve(reply);
+    return true;
+}
+
+function clearTabCancelState(tab) {
+    if (!tab) return;
+    if (tab.cancelTimer) {
+        clearTimeout(tab.cancelTimer);
+        tab.cancelTimer = null;
+    }
+    tab.cancellingId = null;
+}
+
+function removeQueuedEntry(entry) {
+    const idx = requestQueue.indexOf(entry);
+    if (idx === -1) return false;
+    requestQueue.splice(idx, 1);
+    clearTimeout(entry.queueTimer);
+    entry.signal?.removeEventListener("abort", entry.onQueueAbort);
+    return true;
+}
+
+function acquireIdleTab() {
+    for (const [sock, tab] of pairedTabs.entries()) {
+        if (!tab.pending && !tab.cancellingId && !tab.busyUntilIdle && sock.readyState === WebSocket.OPEN) {
+            pairedTabs.delete(sock);
+            pairedTabs.set(sock, tab);
+            return tab;
+        }
+    }
+    return null;
+}
+
+function dispatchToTab(tab, entry) {
+    const remainingMs = entry.deadline - Date.now();
+    if (remainingMs <= 0) {
+        entry.reject(new Error("Timed out waiting for the Gemini tab. Check the chat before retrying."));
+        return;
+    }
+    const timer = setTimeout(() => {
+        if (tab.pending !== active) return;
+        settleTabRequest(tab, new Error("Timed out waiting for the Gemini tab. Check the chat before retrying."));
+        try { tab.socket.terminate(); } catch {}
+    }, remainingMs);
+    const onAbort = () => {
+        if (tab.pending !== active) return;
+        settleTabRequest(tab, new Error("Antigravity cancelled this request. Check Gemini for any message already sent."));
+        clearTabCancelState(tab);
+        if (tab.socket.readyState === WebSocket.OPEN) {
+            tab.cancellingId = entry.id;
+            tab.cancelTimer = setTimeout(() => {
+                if (tab.cancellingId === entry.id) {
+                    tab.cancellingId = null;
+                    tab.cancelTimer = null;
+                    drainQueue();
+                }
+            }, CANCEL_ACK_TIMEOUT_MS);
+            sendAuth(tab.socket, { type: "cancel", id: entry.id });
+        }
+        drainQueue();
+    };
+    const active = {
+        id: entry.id,
+        resolve: entry.resolve,
+        reject: entry.reject,
+        timer,
+        signal: entry.signal,
+        onAbort
+    };
+    tab.pending = active;
+    entry.signal.addEventListener("abort", onAbort, { once: true });
+    sendAuth(tab.socket, {
+        type: "prompt",
+        id: entry.id,
+        prompt: entry.payload.prompt,
+        model: entry.payload.model,
+        reasoning: entry.payload.reasoning,
+        modelExplicit: entry.payload.modelExplicit,
+        reasoningExplicit: entry.payload.reasoningExplicit
+    }, error => {
+        if (error && tab.pending === active) {
+            settleTabRequest(tab, new Error("Could not reach the paired Gemini tab."));
+            try { tab.socket.terminate(); } catch {}
+        }
+    });
+}
+
+function drainQueue() {
+    while (requestQueue.length > 0) {
+        const tab = acquireIdleTab();
+        if (!tab) return;
+        const entry = requestQueue.shift();
+        clearTimeout(entry.queueTimer);
+        entry.signal?.removeEventListener("abort", entry.onQueueAbort);
+        if (entry.signal.aborted) {
+            entry.reject(new Error("Antigravity cancelled this request."));
+            continue;
+        }
+        dispatchToTab(tab, entry);
+    }
 }
 
 const heartbeat = setInterval(() => {
     for (const socket of wss.clients) {
-        if (socket.isAlive === false) {
+        if ((socket.missedPongs ?? 0) > MAX_MISSED_PONGS) {
             socket.terminate();
             continue;
         }
-        socket.isAlive = false;
-        socket.ping();
+        socket.missedPongs = (socket.missedPongs ?? 0) + 1;
+        try { socket.ping(); } catch { socket.terminate(); }
     }
-}, 25_000);
+}, HEARTBEAT_MS);
 heartbeat.unref();
 
 wss.on("connection", socket => {
-    socket.isAlive = true;
-    socket.on("pong", () => { socket.isAlive = true; });
+    socket.once("error", () => socket.terminate());
+    if (pairedTabs.size >= MAX_PAIRED_TABS) {
+        socket.close(1008, "Maximum paired tabs reached");
+        return;
+    }
+    socket.missedPongs = 0;
+    socket.on("pong", () => { socket.missedPongs = 0; });
     let nonce;
     let challenge;
     const handshakeTimer = setTimeout(() => socket.terminate(), 5000);
 
     function pair(message) {
-        if (!browserSocket && !nonce && message?.type === "hello" && hex(message.nonce) &&
+        if (pairedTabs.size >= MAX_PAIRED_TABS) {
+            socket.close(1008, "Maximum paired tabs reached");
+            return;
+        }
+        if (!pairedTabs.has(socket) && !nonce && message?.type === "hello" && hex(message.nonce) &&
             !usedNonces.has(message.nonce) && matchesProof(proof("client:" + message.nonce), message.proof)) {
             nonce = message.nonce;
             challenge = randomBytes(32).toString("hex");
             socket.send(JSON.stringify({ type: "paired", challenge, proof: proof("server:" + nonce + ":" + challenge) }));
             return;
         }
-        if (!browserSocket && nonce && message?.type === "confirm" && !usedNonces.has(nonce) &&
+        if (!pairedTabs.has(socket) && nonce && message?.type === "confirm" && !usedNonces.has(nonce) &&
             matchesProof(proof("confirm:" + nonce + ":" + challenge), message.proof)) {
             if (usedNonces.size >= 1024) usedNonces.delete(usedNonces.values().next().value);
             usedNonces.add(nonce);
@@ -103,24 +217,26 @@ wss.on("connection", socket => {
                 s2cSeq: 0,
                 c2sSeq: 0
             };
-            browserSocket = socket;
+            pairedTabs.set(socket, { socket, pending: null, cancellingId: null, cancelTimer: null, busyUntilIdle: false });
             sendAuth(socket, { type: "ready" });
+            drainQueue();
             return;
         }
         socket.close(1008, "Pairing rejected");
     }
 
     socket.on("message", (data, isBinary) => {
-        socket.isAlive = true;
+        socket.missedPongs = 0;
         if (socket.readyState !== WebSocket.OPEN) return;
-        if (isBinary || (browserSocket !== socket && data.length > 1024)) {
+        if (isBinary || (!pairedTabs.has(socket) && data.length > 1024)) {
             socket.close(1008, "Invalid message");
             return;
         }
         let message;
         try { message = JSON.parse(data.toString("utf8")); }
         catch { socket.close(1008, "Invalid message"); return; }
-        if (browserSocket !== socket) {
+        const tab = pairedTabs.get(socket);
+        if (!tab) {
             pair(message);
             return;
         }
@@ -136,22 +252,45 @@ wss.on("connection", socket => {
         let body;
         try { body = JSON.parse(message.payload); }
         catch { socket.close(1008, "Invalid frame payload"); return; }
-        if (!pending || body?.id !== pending.id) return;
+        if (body?.type === "idle") {
+            tab.busyUntilIdle = false;
+            drainQueue();
+            return;
+        }
+        if (tab.cancellingId && body?.id === tab.cancellingId && body.cancelled === true) {
+            clearTabCancelState(tab);
+            if (body.busy === true) tab.busyUntilIdle = true;
+            drainQueue();
+            return;
+        }
+        if (!tab.pending || body?.id !== tab.pending.id) return;
         if (body.cancelled === true) return;
         if (typeof body.error === "string" && body.error) {
-            settleRequest(new Error(body.error.slice(0, 300)));
+            settleTabRequest(tab, new Error(body.error.slice(0, 300)));
         } else if (typeof body.reply === "string" && body.reply.trim()) {
-            settleRequest(null, body.reply);
+            settleTabRequest(tab, null, body.reply);
         } else {
-            settleRequest(new Error("The browser returned an invalid response."));
+            settleTabRequest(tab, new Error("The browser returned an invalid response."));
         }
+        drainQueue();
     });
-    socket.once("error", () => socket.terminate());
     socket.once("close", () => {
         clearTimeout(handshakeTimer);
-        if (browserSocket !== socket) return;
-        browserSocket = null;
-        settleRequest(new Error("The paired Gemini tab disconnected."));
+        const tab = pairedTabs.get(socket);
+        if (!tab) return;
+        pairedTabs.delete(socket);
+        clearTabCancelState(tab);
+        settleTabRequest(tab, new Error("The paired Gemini tab disconnected."));
+        if (pairedTabs.size === 0) {
+            const dropped = requestQueue.splice(0);
+            for (const entry of dropped) {
+                clearTimeout(entry.queueTimer);
+                entry.signal?.removeEventListener("abort", entry.onQueueAbort);
+                entry.reject(new Error("The paired Gemini tab disconnected."));
+            }
+        } else {
+            drainQueue();
+        }
     });
 });
 
@@ -217,35 +356,33 @@ function prepareRequest(args) {
 }
 
 function callBrowserTab(payload, signal) {
-    const socket = browserSocket;
-    if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("Connect the dedicated Gemini tab first.");
-    if (pending) throw new Error("A request is already waiting for this Gemini tab.");
+    if (pairedTabs.size === 0) throw new Error("Connect the dedicated Gemini tab first.");
     if (signal.aborted) throw new Error("Antigravity cancelled this request.");
     const id = randomUUID();
+    const deadline = Date.now() + REQUEST_TIMEOUT_MS;
     return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            settleRequest(new Error("Timed out waiting for the Gemini tab. Check the chat before retrying."));
-            socket.close(1011, "Request timed out");
-        }, 10 * 60_000);
-        const onAbort = () => {
-            settleRequest(new Error("Antigravity cancelled this request. Check Gemini for any message already sent."));
-            if (socket.readyState === WebSocket.OPEN) {
-                sendAuth(socket, { type: "cancel", id });
+        const entry = { id, payload, deadline, resolve, reject, signal, queueTimer: null, onQueueAbort: null };
+        const idleTab = acquireIdleTab();
+        if (idleTab) {
+            dispatchToTab(idleTab, entry);
+            return;
+        }
+        if (requestQueue.length >= MAX_QUEUED_REQUESTS) {
+            reject(new Error("Too many requests are already queued for the paired Gemini tabs."));
+            return;
+        }
+        entry.queueTimer = setTimeout(() => {
+            if (removeQueuedEntry(entry)) {
+                reject(new Error("Timed out waiting for a busy Gemini tab in queue. Check the chat before retrying."));
+            }
+        }, REQUEST_TIMEOUT_MS);
+        entry.onQueueAbort = () => {
+            if (removeQueuedEntry(entry)) {
+                reject(new Error("Antigravity cancelled this request."));
             }
         };
-        pending = { id, resolve, reject, timer, signal, onAbort };
-        signal.addEventListener("abort", onAbort, { once: true });
-        sendAuth(socket, {
-            type: "prompt",
-            id,
-            prompt: payload.prompt,
-            model: payload.model,
-            reasoning: payload.reasoning,
-            modelExplicit: payload.modelExplicit,
-            reasoningExplicit: payload.reasoningExplicit
-        }, error => {
-            if (error && pending?.id === id) settleRequest(new Error("Could not reach the paired Gemini tab."));
-        });
+        signal.addEventListener("abort", entry.onQueueAbort, { once: true });
+        requestQueue.push(entry);
     });
 }
 
@@ -284,6 +421,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 
 function closeBridge() {
     clearInterval(heartbeat);
+    for (const tab of [...pairedTabs.values()]) {
+        clearTabCancelState(tab);
+        settleTabRequest(tab, new Error("Bridge shutting down."));
+    }
+    pairedTabs.clear();
+    const dropped = requestQueue.splice(0);
+    for (const entry of dropped) {
+        clearTimeout(entry.queueTimer);
+        entry.signal?.removeEventListener("abort", entry.onQueueAbort);
+        entry.reject(new Error("Bridge shutting down."));
+    }
     for (const socket of wss.clients) socket.terminate();
     wss.close();
 }
@@ -293,4 +441,5 @@ await new Promise((resolve, reject) => {
     wss.once("error", reject);
 });
 process.stdin.once("end", closeBridge);
+process.stdin.once("close", closeBridge);
 await server.connect(new StdioServerTransport());

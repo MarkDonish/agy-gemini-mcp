@@ -13,6 +13,11 @@
     const errorSelector = '[role="alert"], .generation-error, .response-error, [data-test-id="response-error"], [data-test-id="generation-stopped"]';
     const modeTriggerSelector = 'button[aria-label*="mode picker" i], button[aria-label*="模式选择"], button[aria-label*="模型选择"], button[aria-label*="切换模式"], bard-mode-switcher button';
     const modeMenuSelector = 'gem-menu[data-test-id="gem-mode-menu"], [data-test-id="bard-mode-popover-menu"]';
+    const RESPONSE_NEEDS_CLEAN = 'code-block, .code-block, pre, .code-block-decoration, .code-block-header, .cdk-visually-hidden, .sr-only, model-thoughts, .thoughts-container, [data-test-id*="thought"]';
+    const RESPONSE_SKIP_SELECTOR = '.code-block-decoration, .code-block-header, .cdk-visually-hidden, .sr-only, button, mat-icon, style, script, noscript, svg, model-thoughts, .thoughts-container, [data-test-id*="thought"]';
+    const IGNORED_LANG_LABELS = new Set(['copy', 'copied', 'code', 'snippet', 'download', '复制', '已复制', '代码', '下载']);
+    const RESPONSE_BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'TABLE', 'UL', 'OL']);
+    const RESPONSE_LINE_TAGS = new Set(['LI', 'DIV']);
     const DEFAULT_MODEL = 'Gemini 4 Neon';
     const DEFAULT_REASONING = 'xhigh';
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -21,10 +26,15 @@
     const REASONING_STORAGE_KEY = 'agyBridgeDefaultReasoning';
     const VALID_REASONING = new Set(['xhigh', 'max', 'high', 'medium', 'low', 'current']);
     const HARD_DEADLINE_MS = 540_000;
+    const RECONNECT_DELAYS_MS = [1500, 3000, 6000, 12000, 20000];
 
     let socket = null;
     let pending = null;
     let autoSend = false;
+    let wantConnected = false;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    let pageUnloading = false;
 
     // Isolate the extension controls from page styles.
     const host = document.createElement('div');
@@ -79,10 +89,12 @@
 
     function idle() {
         show('连接到 Antigravity');
+        status.title = '连接本标签页到 Antigravity；可多开几个 Gemini 标签页分别连接实现并发';
     }
 
     function connected() {
         show('已连接 Antigravity · 点击断开', '#285634');
+        status.title = '支持最多 4 个 Gemini 标签页并行处理多个任务，断线后自动重连';
     }
 
     const visible = el => !!el && el.getClientRects().length > 0;
@@ -203,9 +215,141 @@
         return turns.length ? turns : [...document.querySelectorAll('message-content')];
     };
     const queries = () => [...document.querySelectorAll('user-query')];
+    const isCodeBlockEl = el => {
+        const tag = el?.tagName?.toUpperCase?.() || '';
+        return tag === 'CODE-BLOCK' || tag === 'PRE' || !!el?.classList?.contains?.('code-block');
+    };
+    function readHeaderLabelText(headerEl) {
+        if (!headerEl) return '';
+        const parts = [];
+        const walkHeader = node => {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                const s = (node.textContent || '').trim();
+                if (s) parts.push(s);
+                return;
+            }
+            if (node.nodeType !== 1) return;
+            const tag = (node.tagName || '').toUpperCase();
+            if (tag === 'BUTTON' || tag === 'MAT-ICON' || tag === 'SVG' ||
+                tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') return;
+            if (node.matches?.('.cdk-visually-hidden, .sr-only')) return;
+            for (const child of node.childNodes || []) walkHeader(child);
+        };
+        for (const child of headerEl.childNodes || []) walkHeader(child);
+        return parts.join(' ').trim();
+    }
+    function extractCodeBlock(el) {
+        const headerSpans = [...(el.querySelectorAll?.('.code-block-decoration span, .code-block-header span') || [])]
+            .filter(span => !span.matches?.(RESPONSE_SKIP_SELECTOR) &&
+                !span.closest?.('button, mat-icon, svg, .cdk-visually-hidden, .sr-only'));
+        const spanText = headerSpans.map(span => (span.textContent || '').trim()).find(Boolean) || '';
+        const headerEl = el.querySelector?.('.code-block-decoration, .code-block-header');
+        const labelSource = spanText || readHeaderLabelText(headerEl);
+        const rawToken = (labelSource.split(/\s+/)[0] || '').toLowerCase();
+        const lang = /^[a-z0-9_+#.-]{1,24}$/i.test(rawToken) && !IGNORED_LANG_LABELS.has(rawToken) ? rawToken : '';
+        const codeNode = el.querySelector?.('pre code') || el.querySelector?.('code') || el.querySelector?.('pre') || el;
+        const code = (codeNode?.textContent || '').replace(/\r\n?/g, '\n').replace(/^\n/, '').replace(/\n$/, '');
+        if (!code) return '';
+        let maxBacktickRun = 0;
+        for (const run of code.match(/`+/g) || []) {
+            if (run.length > maxBacktickRun) maxBacktickRun = run.length;
+        }
+        const fence = '`'.repeat(Math.max(3, maxBacktickRun + 1));
+        return fence + lang + '\n' + code + '\n' + fence;
+    }
+    function extractResponseText(body) {
+        const chunks = [];
+        const pushProse = text => {
+            if (!text) return;
+            const prev = chunks[chunks.length - 1];
+            if (prev && !prev.raw) prev.text += text;
+            else chunks.push({ raw: false, text });
+        };
+        const ensureNewlines = count => {
+            if (!chunks.length) return;
+            let prev = chunks[chunks.length - 1];
+            if (!prev.raw) {
+                prev.text = prev.text.replace(/[ \t]+$/, '');
+                if (!prev.text) {
+                    chunks.pop();
+                    if (!chunks.length) return;
+                    prev = chunks[chunks.length - 1];
+                }
+            }
+            if (prev.raw) {
+                chunks.push({ raw: false, text: '\n'.repeat(count) });
+                return;
+            }
+            const existing = (prev.text.match(/\n+$/) || [''])[0].length;
+            if (existing < count) prev.text += '\n'.repeat(count - existing);
+        };
+        const walk = node => {
+            if (!node) return;
+            if (node.nodeType === 3) {
+                const text = (node.textContent || '').replace(/[ \t]*[\r\n]+[ \t]*/g, ' ').replace(/\t+/g, ' ');
+                pushProse(text);
+                return;
+            }
+            if (node.nodeType !== 1) return;
+            if (node.matches?.(RESPONSE_SKIP_SELECTOR)) return;
+            if (isCodeBlockEl(node)) {
+                const fenced = extractCodeBlock(node);
+                if (fenced) {
+                    ensureNewlines(2);
+                    chunks.push({ raw: true, text: fenced });
+                    ensureNewlines(2);
+                }
+                return;
+            }
+            const tag = (node.tagName || '').toUpperCase();
+            if (tag === 'BR') { pushProse('\n'); return; }
+            if (tag === 'HR') { ensureNewlines(2); pushProse('---'); ensureNewlines(2); return; }
+            if (tag === 'TR') {
+                const cells = [];
+                for (const child of node.childNodes || []) {
+                    if (child.nodeType !== 1 || child.matches?.(RESPONSE_SKIP_SELECTOR)) continue;
+                    const ctag = (child.tagName || '').toUpperCase();
+                    if (ctag === 'TD' || ctag === 'TH') {
+                        cells.push(extractResponseText(child).replace(/\s*\n+\s*/g, ' ').trim());
+                    }
+                }
+                if (cells.some(Boolean)) {
+                    ensureNewlines(1);
+                    pushProse(cells.join('\t'));
+                    ensureNewlines(1);
+                }
+                return;
+            }
+            if (RESPONSE_BLOCK_TAGS.has(tag)) {
+                ensureNewlines(2);
+                for (const child of node.childNodes || []) walk(child);
+                ensureNewlines(2);
+                return;
+            }
+            if (RESPONSE_LINE_TAGS.has(tag)) {
+                ensureNewlines(1);
+                for (const child of node.childNodes || []) walk(child);
+                ensureNewlines(1);
+                return;
+            }
+            for (const child of node.childNodes || []) walk(child);
+        };
+        for (const child of body.childNodes || []) walk(child);
+        const normalized = chunks.map((chunk, idx) => {
+            if (chunk.raw) return chunk.text;
+            let s = chunk.text.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').replace(/\n{3,}/g, '\n\n');
+            if (idx === 0) s = s.replace(/^[ \t]+/, '');
+            if (idx === chunks.length - 1) s = s.replace(/[ \t]+$/, '');
+            return s;
+        }).join('');
+        return normalized.replace(/^\n+|\n+$/g, '');
+    }
     function cleanResponse(turn) {
         const body = turn.matches('message-content') ? turn : turn.querySelector('message-content, .model-response-text');
-        return body?.innerText.trim() || '';
+        if (!body) return '';
+        if (!body.querySelector(RESPONSE_NEEDS_CLEAN)) return body.innerText.trim();
+        return extractResponseText(body);
     }
     function readCleanText(el) {
         const clone = el.cloneNode(true);
@@ -289,14 +433,16 @@
 
     const isThinkingLabel = text => /^(?:(?:low|medium|high|xhigh|max|ultra|minimal|fast|balanced|extra\s*thorough)\b|低|中|高|最高|快速|均衡|深度|极高)/i.test(normalize(text));
 
-    async function openModeMenu(req, editor = null) {
-        assertContext(req);
-        const findMenu = () => {
-            const direct = visibleElement(modeMenuSelector);
-            if (direct) return direct;
-            return [...document.querySelectorAll('gem-menu[role="menu"], [role="menu"]')]
-                .find(m => visible(m) && m.querySelector('[data-test-id^="bard-mode-option-"]')) || null;
-        };
+    function findModeMenu() {
+        const direct = visibleElement(modeMenuSelector);
+        if (direct) return direct;
+        return [...document.querySelectorAll('gem-menu[role="menu"], [role="menu"], .cdk-overlay-pane')]
+            .find(m => visible(m) && m.querySelector('[data-test-id^="bard-mode-option-"]')) || null;
+    }
+
+    const isEnabledTrigger = btn => !!btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true';
+
+    function getModeTriggers(editor = null) {
         const composer = editor && composerOf(editor);
         const triggers = [];
         if (composer) {
@@ -307,24 +453,124 @@
         for (const btn of document.querySelectorAll(modeTriggerSelector)) {
             if (visible(btn) && !triggers.includes(btn)) triggers.push(btn);
         }
-        let menu = findMenu();
-        if (menu) return { menu, trigger: triggers[0] || null };
-        if (!triggers.length) throw new Error('未找到 Gemini 模型选择器，请确认处于对话页或改用 model="current"。');
-        for (const trigger of triggers) {
-            trigger.click();
-            for (let i = 0; i < 12; i++) {
-                await sleep(100);
+        const scoreOf = btn => {
+            const label = (btn.getAttribute('aria-label') || '').toLowerCase();
+            const explicitPicker = /mode\s*picker|模式选择|模型选择|切换模式/.test(label) || !!btn.getAttribute('aria-haspopup');
+            return (isEnabledTrigger(btn) ? 4 : 0) + (composer && composer.contains(btn) ? 2 : 0) + (explicitPicker ? 1 : 0);
+        };
+        return triggers.sort((a, b) => scoreOf(b) - scoreOf(a));
+    }
+
+    function dismissStrayOverlays() {
+        const esc = new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true, cancelable: true });
+        (document.activeElement || document.body)?.dispatchEvent(esc);
+        document.dispatchEvent(esc);
+        for (const bd of document.querySelectorAll('.cdk-overlay-backdrop, .cdk-overlay-backdrop-showing')) {
+            if (visible(bd)) bd.click();
+        }
+    }
+
+    function dispatchPointerClick(el) {
+        el.scrollIntoView?.({ block: 'nearest' });
+        el.focus?.({ preventScroll: true });
+        for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+            const Ctor = type.startsWith('pointer') && typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+            el.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window }));
+        }
+        el.click();
+    }
+
+    async function pollUntil(req, checkFn, timeoutMs, intervalMs = 120, onTick = null) {
+        const start = Date.now();
+        const deadline = start + timeoutMs;
+        let result = checkFn();
+        if (result) return result;
+        while (Date.now() < deadline) {
+            await sleep(intervalMs);
+            assertContext(req);
+            result = checkFn();
+            if (result) return result;
+            if (onTick) {
+                await onTick(Date.now() - start);
                 assertContext(req);
-                menu = findMenu();
-                if (menu) return { menu, trigger };
+                result = checkFn();
+                if (result) return result;
             }
         }
-        throw new Error('无法展开 Gemini 模型选择菜单。');
+        assertContext(req);
+        return checkFn();
+    }
+
+    const waitForMenu = (req, timeoutMs) => pollUntil(req, findModeMenu, timeoutMs, 120);
+
+    async function openModeMenu(req, editor = null) {
+        assertContext(req);
+        let menu = findModeMenu();
+        if (menu) return { menu, trigger: getModeTriggers(editor)[0] || null };
+
+        if (!getModeTriggers(editor).some(isEnabledTrigger)) {
+            await pollUntil(req, () => !!findModeMenu() || getModeTriggers(editor).some(isEnabledTrigger), 2000, 150);
+        }
+        menu = findModeMenu();
+        if (menu) return { menu, trigger: getModeTriggers(editor)[0] || null };
+        if (!getModeTriggers(editor).length) {
+            throw new Error('未找到 Gemini 模型选择器，请确认处于对话页或改用 model="current"。');
+        }
+
+        const tryActivate = async (trigger, activate, timeoutMs) => {
+            const existing = findModeMenu();
+            if (existing) return { menu: existing, trigger: trigger || getModeTriggers(editor)[0] || null };
+            if (!trigger) return null;
+            activate(trigger);
+            const opened = await waitForMenu(req, timeoutMs);
+            return opened ? { menu: opened, trigger } : null;
+        };
+
+        let result = await tryActivate(getModeTriggers(editor)[0], t => {
+            t.scrollIntoView?.({ block: 'nearest' });
+            t.focus?.({ preventScroll: true });
+            t.click();
+        }, 1200);
+        if (result) return result;
+
+        dismissStrayOverlays();
+        await sleep(180);
+        assertContext(req);
+        result = await tryActivate(getModeTriggers(editor)[0], dispatchPointerClick, 1200);
+        if (result) return result;
+
+        result = await tryActivate(getModeTriggers(editor)[0], t => {
+            t.scrollIntoView?.({ block: 'nearest' });
+            t.focus?.({ preventScroll: true });
+            for (const key of ['Enter', 'ArrowDown']) {
+                if (key === 'ArrowDown' && findModeMenu()) break;
+                t.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, keyCode: key === 'Enter' ? 13 : 40, bubbles: true, cancelable: true }));
+            }
+        }, 1000);
+        if (result) return result;
+
+        dismissStrayOverlays();
+        await sleep(250);
+        assertContext(req);
+        for (let idx = 0; idx < 3; idx++) {
+            const live = getModeTriggers(editor);
+            const enabled = live.filter(isEnabledTrigger);
+            const candidate = (enabled.length ? enabled : live)[idx];
+            if (!candidate) break;
+            result = await tryActivate(candidate, dispatchPointerClick, 900);
+            if (result) return result;
+        }
+
+        const all = getModeTriggers(editor);
+        const enabled = all.filter(isEnabledTrigger);
+        const backdrops = [...document.querySelectorAll('.cdk-overlay-backdrop, .cdk-overlay-backdrop-showing')].filter(visible).length;
+        throw new Error('无法展开 Gemini 模型选择菜单（triggers=' + all.length + ', enabled=' + enabled.length +
+            ', backdrops=' + backdrops + ', hidden=' + (document.hidden ? 1 : 0) + '）。');
     }
 
     async function closeModeMenu(trigger = null, editor = null) {
-        const findOpenMenu = () => visibleElement(modeMenuSelector) ||
-            [...document.querySelectorAll('gem-menu[role="menu"]')].find(m => visible(m) &&
+        const findOpenMenu = () => findModeMenu() ||
+            [...document.querySelectorAll('gem-menu[role="menu"], [role="menu"]')].find(m => visible(m) &&
                 (m.querySelector('[data-test-id^="bard-mode-option-"]') ||
                     [...m.querySelectorAll('[role="menuitemradio"]')].some(el => isThinkingLabel(el.innerText || el.textContent || ''))));
         let openMenu = findOpenMenu();
@@ -336,10 +582,16 @@
         openMenu = findOpenMenu();
         if (openMenu) {
             const activeTrigger = (trigger && visible(trigger) ? trigger : null) ||
-                visibleElement(modeTriggerSelector, (editor && composerOf(editor)) || document) ||
-                visibleElement(modeTriggerSelector);
+                getModeTriggers(editor)[0] || null;
             activeTrigger?.click();
             await sleep(200);
+            openMenu = findOpenMenu();
+        }
+        if (openMenu) {
+            for (const bd of document.querySelectorAll('.cdk-overlay-backdrop, .cdk-overlay-backdrop-showing')) {
+                if (visible(bd)) bd.click();
+            }
+            await sleep(180);
         }
         if (findOpenMenu()) throw new Error('无法关闭 Gemini 模型选择菜单，请手动收起后再试。');
     }
@@ -348,11 +600,16 @@
         const wantModel = (req.model || DEFAULT_MODEL).trim();
         const wantReasoning = (req.reasoning || DEFAULT_REASONING).trim().toLowerCase();
         if (wantModel.toLowerCase() === 'current' && wantReasoning === 'current') return;
+        if (wantModel.toLowerCase() !== 'current' && wantReasoning === 'current' &&
+            !/^auto\b/i.test(wantModel) && modelTriggerReflects(wantModel, editor)) return;
 
         let opened = await openModeMenu(req, editor);
         let menu = opened.menu;
         let trigger = opened.trigger;
         let activeModelText = '';
+        let modelSwitched = false;
+        const findThinkingItem = m => [...(m?.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]') || [])]
+            .find(el => visible(el) && /thinking\s*level|思考|推理/i.test(normalize(el.innerText || el.textContent || ''))) || null;
         try {
             if (wantModel.toLowerCase() !== 'current') {
                 const modelItems = [...menu.querySelectorAll('gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"]')].filter(visible);
@@ -368,16 +625,17 @@
                 }
                 activeModelText = normalize(match.innerText || match.textContent || '');
                 if (!isSelectedItem(match)) {
+                    modelSwitched = true;
                     match.click();
-                    let confirmed = false;
-                    for (let i = 0; i < 8; i++) {
-                        await sleep(100);
-                        assertContext(req);
-                        if (isSelectedItem(match) || (!visible(menu) && modelTriggerReflects(wantModel, editor))) {
-                            confirmed = true;
-                            break;
-                        }
-                    }
+                    let retriedMatch = false;
+                    const confirmed = await pollUntil(req,
+                        () => isSelectedItem(match) || (!visible(menu) && modelTriggerReflects(wantModel, editor)),
+                        1200, 120, elapsed => {
+                            if (!retriedMatch && elapsed >= 450 && visible(match) && !isSelectedItem(match)) {
+                                retriedMatch = true;
+                                dispatchPointerClick(match);
+                            }
+                        });
                     if (!confirmed) {
                         opened = await openModeMenu(req, editor);
                         menu = opened.menu;
@@ -396,19 +654,24 @@
             }
 
             if (wantReasoning !== 'current') {
+                if (modelSwitched) {
+                    await sleep(150);
+                    assertContext(req);
+                }
                 opened = await openModeMenu(req, editor);
                 menu = opened.menu;
                 trigger = opened.trigger;
                 // Matches both wide-viewport flyout submenu ("Thinking level ▸") and narrow-viewport accordion ("Thinking level ⌄").
-                const thinkingItem = [...menu.querySelectorAll('gem-menu-item[role="menuitem"], [role="menuitem"]')]
-                    .find(el => visible(el) && /thinking\s*level|思考|推理/i.test(normalize(el.innerText || el.textContent || '')));
+                let thinkingItem = findThinkingItem(menu);
                 const isAutoModel = /^auto\b/i.test(activeModelText);
                 if (!thinkingItem) {
                     if (isAutoModel && !req.reasoningExplicit) return;
                     throw new Error('未找到「Thinking level」推理强度菜单，无法设置推理强度。');
                 }
                 const getLevelItems = () => {
-                    const inline = [...thinkingItem.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]')].filter(visible);
+                    const inline = thinkingItem && visible(thinkingItem)
+                        ? [...thinkingItem.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]')].filter(visible)
+                        : [];
                     if (inline.length) return inline;
                     return [...document.querySelectorAll('gem-menu[role="menu"] gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')]
                         .filter(el => visible(el) &&
@@ -423,22 +686,41 @@
                             target.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true }));
                         }
                     };
-                    const clickTarget = thinkingItem.querySelector('gem-menu-item-content, .label-container, .label') || thinkingItem;
-                    dispatchHover(thinkingItem);
-                    dispatchHover(clickTarget);
-                    clickTarget.click();
-                    for (let i = 0; i < 20; i++) {
-                        await sleep(100);
-                        assertContext(req);
+                    const triggerThinking = item => {
+                        if (!item || !visible(item)) return;
+                        const target = item.querySelector('gem-menu-item-content, .label-container, .label') || item;
+                        dispatchHover(item);
+                        dispatchHover(target);
+                        target.click();
+                    };
+                    triggerThinking(thinkingItem);
+                    let clickedRetry = false;
+                    let arrowRetry = false;
+                    await pollUntil(req, () => {
                         levels = getLevelItems();
-                        if (levels.length) break;
-                        if (i === 5) thinkingItem.click();
-                        if (i === 10) {
-                            dispatchHover(thinkingItem);
-                            thinkingItem.focus?.();
-                            thinkingItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }));
+                        return levels.length > 0;
+                    }, 2500, 120, async elapsed => {
+                        if (!visible(thinkingItem)) {
+                            opened = await openModeMenu(req, editor);
+                            menu = opened.menu;
+                            trigger = opened.trigger;
+                            thinkingItem = findThinkingItem(menu);
+                            if (!thinkingItem) return;
+                            triggerThinking(thinkingItem);
+                            return;
                         }
-                    }
+                        if (!clickedRetry && elapsed >= 500) {
+                            clickedRetry = true;
+                            if (visible(thinkingItem)) thinkingItem.click();
+                        } else if (!arrowRetry && elapsed >= 1100) {
+                            arrowRetry = true;
+                            if (visible(thinkingItem)) {
+                                dispatchHover(thinkingItem);
+                                thinkingItem.focus?.({ preventScroll: true });
+                                thinkingItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }));
+                            }
+                        }
+                    });
                 }
                 const unlocked = levels.filter(el => !isLockedItem(el));
                 if (!unlocked.length) throw new Error('未能展开「Thinking level」推理强度档位列表。');
@@ -456,17 +738,16 @@
                 if (!chosen) throw new Error('在 Thinking level 中未找到推理强度档位：' + wantReasoning);
                 if (!isSelectedItem(chosen)) {
                     chosen.click();
-                    await sleep(350);
-                    assertContext(req);
-                    if (visible(chosen) && !isSelectedItem(chosen)) {
-                        for (let i = 0; i < 6; i++) {
-                            await sleep(100);
-                            assertContext(req);
-                            if (!visible(chosen) || isSelectedItem(chosen)) break;
-                        }
-                        if (visible(chosen) && !isSelectedItem(chosen)) {
-                            throw new Error('未能确认 Thinking level 已切换至：' + wantReasoning);
-                        }
+                    let retriedChosen = false;
+                    const settled = await pollUntil(req, () => !visible(chosen) || isSelectedItem(chosen),
+                        1500, 120, elapsed => {
+                            if (!retriedChosen && elapsed >= 450 && visible(chosen) && !isSelectedItem(chosen)) {
+                                retriedChosen = true;
+                                dispatchPointerClick(chosen);
+                            }
+                        });
+                    if (!settled) {
+                        throw new Error('未能确认 Thinking level 已切换至：' + wantReasoning);
                     }
                 }
             }
@@ -495,8 +776,11 @@
         req.expectedDraft = expectedDraft;
         req.submitted = false;
         let sent = false;
-        for (let i = 0; i < 20; i++) {
-            await sleep(250);
+        const sendDeadline = Date.now() + 5000;
+        let firstSendCheck = true;
+        while (firstSendCheck || Date.now() < sendDeadline) {
+            await sleep(firstSendCheck ? 60 : 150);
+            firstSendCheck = false;
             if (currentComposer(req) !== editor || normalizeDraft(draft(editor)) !== expectedDraft) {
                 throw new Error('输入框内容与待发送正文不符，请手动检查草稿。');
             }
@@ -521,8 +805,10 @@
         let allocatedUrl = '';
         let lastText = '';
         let stable = 0;
+        let finished = false;
+        let finishedSince = 0;
         while (Date.now() < deadline) {
-            await sleep(750);
+            await sleep(finished ? 350 : 600);
             assertContext(req, false);
             const userTurns = queries();
             const userTurn = userTurns[priorQueries];
@@ -533,7 +819,10 @@
                 if (expandBtn) {
                     expandBtn.click();
                     req.expandedQuery = true;
-                    continue;
+                    await sleep(120);
+                    assertContext(req, false);
+                    displayedText = queryTextOf(userTurn);
+                    matched = !!displayedText && matchesPrompt(displayedText, req.prompt);
                 }
             }
             if (allocatedUrl && allocatedUrl !== location.href) throw new Error('等待确认新会话期间页面再次改变。');
@@ -556,16 +845,21 @@
             const turnErrors = turn ? [turn, ...turn.querySelectorAll(errorSelector)].filter(el => el.matches?.(errorSelector) && visible(el)) : [];
             if (turnErrors.length || globalAlerts.length) throw new Error('Gemini 报告生成出错，已放弃答复。');
             if (!turn || !matched) {
+                finished = false;
+                stable = 0;
+                finishedSince = 0;
                 if (Date.now() >= startDeadline) throw new Error('未能确认当前请求对应的 Gemini 新回复。');
                 continue;
             }
             const text = cleanResponse(turn);
-            const finished = !streaming && [...turn.querySelectorAll(completedSelector)].some(el =>
+            finished = !streaming && [...turn.querySelectorAll(completedSelector)].some(el =>
                 visible(el) && !el.closest('pre, code, code-block, .code-block, .code-block-decoration, [class*="code-block"], [class*="code-container"]'));
             if (finished && text && text === lastText) {
-                if (++stable >= 4) return text;
+                if (!finishedSince) finishedSince = Date.now();
+                if (++stable >= 2 && (Date.now() - finishedSince >= 1100)) return text;
             } else {
                 stable = 0;
+                finishedSince = 0;
             }
             lastText = text;
         }
@@ -595,12 +889,36 @@
         return session.sendChain;
     }
 
+    function waitUntilIdle(targetSocket) {
+        let checks = 0;
+        const timer = setInterval(() => {
+            if (socket !== targetSocket || targetSocket.readyState !== WebSocket.OPEN || !visibleElement(stopSelector) || ++checks >= 120) {
+                clearInterval(timer);
+                if (socket === targetSocket && targetSocket.readyState === WebSocket.OPEN) {
+                    sendSigned(targetSocket, { type: 'idle' });
+                    if (!pending) connected();
+                }
+            }
+        }, 1000);
+    }
+
     function finish(req, payload) {
         if (pending !== req) return;
         clearTimeout(req.timer);
         pending = null;
         if (!req.submitted) clearUnchangedDraft(req);
         if (socket === req.socket && socket.readyState === WebSocket.OPEN) {
+            if (req.cancelled) {
+                const stillStreaming = req.submitted && !!visibleElement(stopSelector);
+                sendSigned(req.socket, { id: req.id, cancelled: true, ...(stillStreaming ? { busy: true } : {}) });
+                if (stillStreaming) {
+                    show('等待原请求停稳后再接新任务', '#2b426c');
+                    waitUntilIdle(req.socket);
+                } else {
+                    connected();
+                }
+                return;
+            }
             sendSigned(req.socket, { id: req.id, ...payload });
             connected();
         }
@@ -618,11 +936,46 @@
         );
     }
 
-    function connect() {
-        if (!isChat()) { show('请先打开 Gemini 对话，再点击连接'); return; }
+    function cancelReconnect() {
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+    }
+
+    function scheduleReconnect(immediate = false) {
+        if (pageUnloading || !wantConnected || socket || !isChat()) return;
+        if (reconnectTimer) {
+            if (!immediate) return;
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
+        const delay = immediate
+            ? 250
+            : RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+        if (!immediate) reconnectAttempt++;
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            if (!pageUnloading && wantConnected && !socket && isChat()) connect();
+        }, delay);
+    }
+
+    function connect(userInitiated = false) {
+        cancelReconnect();
+        if (socket) return;
+        if (!isChat()) {
+            if (userInitiated) wantConnected = false;
+            show('请先打开 Gemini 对话，再点击连接');
+            return;
+        }
         if (typeof AGY_BRIDGE_PAIRING !== 'string' || !/^[0-9a-f]{64}$/.test(AGY_BRIDGE_PAIRING)) {
+            wantConnected = false;
             show('缺少配对设置，请加载安装脚本生成的扩展');
             return;
+        }
+        if (userInitiated) {
+            wantConnected = true;
+            reconnectAttempt = 0;
         }
         const client = new WebSocket('ws://127.0.0.1:24651/bridge', 'agy.v1');
         socket = client;
@@ -643,7 +996,7 @@
                 if (socket === client && client.readyState === WebSocket.OPEN) client.send(JSON.stringify({type: 'hello', nonce, proof}));
             } catch { client.close(); }
         };
-        client.onclose = () => {
+        client.onclose = event => {
             clearTimeout(pairingTimeout);
             if (socket !== client) return;
             socket = null;
@@ -652,7 +1005,22 @@
                 if (!pending.submitted) clearUnchangedDraft(pending);
             }
             pending = null;
-            show('连接已断开 · 点击重新连接');
+            if (pageUnloading || !wantConnected) {
+                idle();
+                return;
+            }
+            if (event?.code === 1008) {
+                wantConnected = false;
+                cancelReconnect();
+                show('已达并发上限或配对被拒 · 点击重试');
+                return;
+            }
+            if (!isChat()) {
+                show('已离开对话页 · 回到对话后自动重连', '#695100');
+                return;
+            }
+            scheduleReconnect();
+            show('连接已断开 · 自动重连中（点击停止）', '#695100');
         };
         let receiveQueue = Promise.resolve();
         client.onmessage = event => {
@@ -700,6 +1068,7 @@
             if (pairingState === 'awaiting-ready') {
                 if (payload?.type !== 'ready') { client.close(); return; }
                 pairingState = 'ready';
+                reconnectAttempt = 0;
                 clearTimeout(pairingTimeout);
                 connected();
                 return;
@@ -709,10 +1078,12 @@
                     const cancelledReq = pending;
                     cancelledReq.cancelled = true;
                     clearTimeout(cancelledReq.timer);
-                    pending = null;
-                    if (!cancelledReq.submitted) clearUnchangedDraft(cancelledReq);
-                    connected();
-                    sendSigned(client, { id: payload.id, cancelled: true });
+                    if (!cancelledReq.working) {
+                        pending = null;
+                        clearUnchangedDraft(cancelledReq);
+                        connected();
+                        sendSigned(client, { id: payload.id, cancelled: true });
+                    }
                 }
                 return;
             }
@@ -735,6 +1106,10 @@
             }
             const prefs = await storedPreferences();
             if (socket !== client || client.readyState !== WebSocket.OPEN) return;
+            if (pending || !isChat() || pageUnloading) {
+                sendSigned(client, { id: payload.id, error: '当前会话正忙或未处于 Gemini 对话页。' });
+                return;
+            }
             const model = modelExplicit ? rawMsgModel.trim() : prefs.model;
             const reasoning = reasoningExplicit ? rawMsgReasoning.trim().toLowerCase() : prefs.reasoning;
             const req = {
@@ -766,16 +1141,37 @@
     }
 
     window.addEventListener('pagehide', () => {
+        pageUnloading = true;
+        cancelReconnect();
         if (socket) {
             try { socket.close(1000, 'Page unloading'); } catch {}
+        }
+    });
+
+    window.addEventListener('pageshow', () => {
+        pageUnloading = false;
+        if (wantConnected && !socket && isChat()) {
+            reconnectAttempt = 0;
+            scheduleReconnect(true);
         }
     });
 
     setInterval(() => {
         if (socket && !pending && !isChat()) {
             try { socket.close(1000, 'Left chat'); } catch {}
+        } else if (wantConnected && !pageUnloading && !socket && !reconnectTimer && isChat()) {
+            scheduleReconnect(true);
         }
     }, 2000);
+
+    const resumeReconnect = () => {
+        if (!document.hidden && wantConnected && !pageUnloading && !socket && isChat()) {
+            reconnectAttempt = 0;
+            scheduleReconnect(true);
+        }
+    };
+    document.addEventListener('visibilitychange', resumeReconnect);
+    window.addEventListener('online', resumeReconnect);
 
     document.addEventListener('click', event => {
         if (event.isTrusted && pending?.working && event.composedPath().some(node => node?.matches?.(stopSelector))) {
@@ -803,10 +1199,19 @@
         if (!event.isTrusted) return;
         if (pending) {
             runRequest(pending, false);
-        } else if (socket) {
-            socket.close(1000, 'User disconnected');
+        } else if (socket || wantConnected) {
+            wantConnected = false;
+            cancelReconnect();
+            if (socket) {
+                const stale = socket;
+                socket = null;
+                idle();
+                try { stale.close(1000, 'User disconnected'); } catch {}
+            } else {
+                idle();
+            }
         } else {
-            connect();
+            connect(true);
         }
     });
 
