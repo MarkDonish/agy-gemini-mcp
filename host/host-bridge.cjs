@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Modified 2026-12-08 for portable Docker discovery, fixed container restrictions,
-// authenticated multi-client local MCP sharing, and deterministic failover.
+// authenticated multi-client local MCP sharing, cross-platform Windows support, and deterministic failover.
 "use strict";
 
 const { spawn, spawnSync } = require("node:child_process");
@@ -10,6 +10,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
+const IS_WIN = process.platform === "win32";
 const CONTEXT = "desktop-linux";
 const IPC_PROTOCOL = "gwb-ipc-v1";
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
@@ -19,17 +20,62 @@ const MAX_WRITE_BUFFER_BYTES = 2 * 1024 * 1024;
 const STARTUP_DEADLINE_MS = 6_000;
 const INIT_TIMEOUT_MS = 8_000;
 
-function dockerBinary() {
-    const candidates = process.env.DOCKER_BIN !== undefined ? [process.env.DOCKER_BIN] : [
+function pathModuleFor(platform) {
+    return platform === "win32" ? path.win32 : path.posix;
+}
+
+function dockerCandidates(platform = process.platform, env = process.env, homedir = os.homedir()) {
+    const pathApi = pathModuleFor(platform);
+    if (env.DOCKER_BIN !== undefined) {
+        return [env.DOCKER_BIN];
+    }
+    if (platform === "win32") {
+        const pathEntries = (env.PATH ?? env.Path ?? "").split(pathApi.delimiter).filter(Boolean);
+        return [
+            env.ProgramFiles ? pathApi.join(env.ProgramFiles, "Docker", "Docker", "resources", "bin", "docker.exe") : "",
+            env["ProgramFiles(x86)"] ? pathApi.join(env["ProgramFiles(x86)"], "Docker", "Docker", "resources", "bin", "docker.exe") : "",
+            env.LOCALAPPDATA ? pathApi.join(env.LOCALAPPDATA, "Docker", "Docker", "resources", "bin", "docker.exe") : "",
+            homedir ? pathApi.join(homedir, ".docker", "bin", "docker.exe") : "",
+            ...pathEntries.map(directory => pathApi.join(directory, "docker.exe"))
+        ].filter(Boolean);
+    }
+    const pathEntries = (env.PATH ?? "").split(pathApi.delimiter).filter(Boolean);
+    return [
         "/usr/local/bin/docker",
         "/opt/homebrew/bin/docker",
-        path.join(os.homedir(), ".docker/bin/docker"),
-        path.join(os.homedir(), "Applications/Docker.app/Contents/Resources/bin/docker"),
+        pathApi.join(homedir, ".docker/bin/docker"),
+        pathApi.join(homedir, "Applications/Docker.app/Contents/Resources/bin/docker"),
         "/Applications/Docker.app/Contents/Resources/bin/docker",
-        ...(process.env.PATH ?? "").split(path.delimiter).map(directory => path.join(directory, "docker"))
+        ...pathEntries.map(directory => pathApi.join(directory, "docker"))
     ];
+}
+
+function isLocalDockerHost(host, platform = process.platform) {
+    const trimmed = String(host ?? "").trim();
+    if (platform === "win32") {
+        return /^npipe:\/\/\/\/\.\/pipe\/[A-Za-z0-9_.-]+$/i.test(trimmed);
+    }
+    return trimmed.startsWith("unix:///");
+}
+
+function containerUserArg(platform = process.platform, uid = null, gid = null) {
+    if (platform === "win32") {
+        return "1000:1000";
+    }
+    return (uid ?? process.getuid()) + ":" + (gid ?? process.getgid());
+}
+
+function deriveWindowsPipePath(port, installHash, secret) {
+    return "\\\\.\\pipe\\agy-gwb-" + port + "-" +
+        ipcHmac(secret, "ipc-pipe:" + port + ":" + installHash).slice(0, 32);
+}
+
+function dockerBinary(platform = process.platform, env = process.env, homedir = os.homedir()) {
+    const pathApi = pathModuleFor(platform);
+    const candidates = dockerCandidates(platform, env, homedir);
     for (const file of candidates) {
-        if (!path.isAbsolute(file)) continue;
+        if (!file || !pathApi.isAbsolute(file)) continue;
+        if (platform === "win32" && !/\.exe$/i.test(file)) continue;
         try {
             fs.accessSync(file, fs.constants.X_OK);
             if (fs.statSync(file).isFile()) return file;
@@ -43,14 +89,96 @@ function dockerBinary() {
 function localDocker() {
     const binary = dockerBinary();
     const result = spawnSync(binary, ["--context", CONTEXT, "context", "inspect", CONTEXT,
-        "--format", "{{.Endpoints.docker.Host}}"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-    if (result.status !== 0 || !result.stdout.trim().startsWith("unix:///")) {
+        "--format", "{{.Endpoints.docker.Host}}"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true
+    });
+    if (result.status !== 0 || !isLocalDockerHost(result.stdout)) {
         throw new Error("A local Docker Desktop context (desktop-linux) is required.");
     }
     return binary;
 }
 
+function windowsPowerShellPath(env = process.env) {
+    const winDir = env.SystemRoot || env.WINDIR;
+    if (!winDir || !path.win32.isAbsolute(winDir)) {
+        throw new Error("SystemRoot/WINDIR is unavailable for Windows security checks.");
+    }
+    const psBin = path.win32.join(winDir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+    const stat = fs.lstatSync(psBin, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.isSymbolicLink()) {
+        throw new Error("Windows PowerShell executable could not be verified in System32.");
+    }
+    return psBin;
+}
+
+const WIN_ACL_CHECK_SCRIPT = [
+    "$ErrorActionPreference = 'Stop'",
+    "$rawList = $env:GWB_ACL_LIST",
+    "if (-not $rawList) { exit 2 }",
+    "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
+    "$allowed = @($me, 'S-1-5-18', 'S-1-5-32-544')",
+    "foreach ($entry in ($rawList -split \"`n\")) {",
+    "  if (-not $entry) { continue }",
+    "  $sep = $entry.IndexOf('|')",
+    "  if ($sep -le 0) { exit 2 }",
+    "  $expect = $entry.Substring(0, $sep)",
+    "  $p = $entry.Substring($sep + 1)",
+    "  $item = Get-Item -LiteralPath $p -Force",
+    "  if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { exit 3 }",
+    "  if ($expect -eq 'dir' -and -not $item.PSIsContainer) { exit 4 }",
+    "  if ($expect -eq 'file' -and $item.PSIsContainer) { exit 5 }",
+    "  $acl = Get-Acl -LiteralPath $p",
+    "  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value",
+    "  if ($allowed -notcontains $owner) { exit 6 }",
+    "  $seenMe = $false",
+    "  foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {",
+    "    if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }",
+    "    $sid = $rule.IdentityReference.Value",
+    "    if ($allowed -notcontains $sid) { exit 7 }",
+    "    if ($sid -eq $me) { $seenMe = $true }",
+    "  }",
+    "  if (-not $seenMe) { exit 8 }",
+    "}"
+].join("; ");
+
+function assertWindowsPrivateBatch(entries) {
+    const serialized = [];
+    for (const { targetPath, isDir } of entries) {
+        const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+        if (!stat || stat.isSymbolicLink() || (isDir ? !stat.isDirectory() : (!stat.isFile() || stat.nlink !== 1))) {
+            throw new Error("Invalid local bridge files or permissions. Run the installer again.");
+        }
+        serialized.push((isDir ? "dir|" : "file|") + targetPath);
+    }
+    const encoded = Buffer.from(WIN_ACL_CHECK_SCRIPT, "utf16le").toString("base64");
+    const result = spawnSync(windowsPowerShellPath(), [
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        encoded
+    ], {
+        cwd: __dirname,
+        encoding: "utf8",
+        stdio: ["ignore", "ignore", "ignore"],
+        windowsHide: true,
+        timeout: 10_000,
+        env: {
+            ...process.env,
+            GWB_ACL_LIST: serialized.join("\n")
+        }
+    });
+    if (result.status !== 0) {
+        throw new Error("Invalid local Windows bridge permissions or symlink/junction detected. Run install.ps1 again.");
+    }
+}
+
 function assertPrivateDir(folder) {
+    if (IS_WIN) {
+        assertWindowsPrivateBatch([{ targetPath: folder, isDir: true }]);
+        return;
+    }
     const stat = fs.lstatSync(folder, { throwIfNoEntry: false });
     if (!stat?.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) {
         throw new Error("Use the bridge installed in a private, user-owned directory.");
@@ -63,6 +191,13 @@ function installedFile(directory, name, isSecret = false) {
     assertPrivateDir(__dirname);
     assertPrivateDir(parent);
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (IS_WIN) {
+        if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) {
+            throw new Error("Invalid local bridge files or permissions. Run the installer again.");
+        }
+        assertWindowsPrivateBatch([{ targetPath: file, isDir: false }]);
+        return file;
+    }
     if (!stat?.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.uid !== process.getuid() ||
         (stat.mode & 0o022) !== 0 || (isSecret && (stat.mode & 0o777) !== 0o600)) {
         throw new Error("Invalid local bridge files or permissions. Run the installer again.");
@@ -70,7 +205,48 @@ function installedFile(directory, name, isSecret = false) {
     return file;
 }
 
-function readPairingSecret(file) {
+function installedBridgeFiles() {
+    if (IS_WIN) {
+        const pairingDir = path.join(__dirname, "pairing");
+        const pairingFile = path.join(pairingDir, "secret");
+        const sampleDir = path.join(__dirname, "sample");
+        const sampleFile = path.join(sampleDir, "hello.txt");
+        assertWindowsPrivateBatch([
+            { targetPath: __dirname, isDir: true },
+            { targetPath: pairingDir, isDir: true },
+            { targetPath: pairingFile, isDir: false },
+            { targetPath: sampleDir, isDir: true },
+            { targetPath: sampleFile, isDir: false }
+        ]);
+        return { pairingFile, sampleFile };
+    }
+    return {
+        pairingFile: installedFile("pairing", "secret", true),
+        sampleFile: installedFile("sample", "hello.txt")
+    };
+}
+
+function readPairingSecret(file, skipAclCheck = false) {
+    if (IS_WIN) {
+        if (!skipAclCheck) assertWindowsPrivateBatch([{ targetPath: file, isDir: false }]);
+        const lstat = fs.lstatSync(file);
+        if (!lstat.isFile() || lstat.isSymbolicLink() || lstat.nlink !== 1 || lstat.size > 128) {
+            throw new Error("Invalid local pairing secret permissions.");
+        }
+        const fd = fs.openSync(file, fs.constants.O_RDONLY);
+        try {
+            const fstat = fs.fstatSync(fd);
+            if (!fstat.isFile() || fstat.nlink !== 1 || fstat.size > 128 ||
+                fstat.dev !== lstat.dev || fstat.ino !== lstat.ino) {
+                throw new Error("Invalid local pairing secret permissions.");
+            }
+            const secret = fs.readFileSync(fd, "utf8").trim();
+            if (!/^[0-9a-f]{64}$/.test(secret)) throw new Error("Invalid local pairing secret format.");
+            return secret;
+        } finally {
+            fs.closeSync(fd);
+        }
+    }
     const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
     const fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     try {
@@ -87,7 +263,10 @@ function readPairingSecret(file) {
     }
 }
 
-function resolveIpcPath(port) {
+function resolveIpcPath(port, installHash, secret) {
+    if (IS_WIN) {
+        return deriveWindowsPipePath(port, installHash, secret);
+    }
     const uid = process.getuid();
     const candidates = [
         path.join(path.dirname(__dirname), ".gwb-ipc-" + uid),
@@ -173,12 +352,11 @@ const relayCode = `
 `;
 
 function startBridge(docker, port, image) {
-    process.umask(0o077);
-    const pairingFile = installedFile("pairing", "secret", true);
-    const sampleFile = installedFile("sample", "hello.txt");
-    const secret = readPairingSecret(pairingFile);
+    if (!IS_WIN) process.umask(0o077);
+    const { pairingFile, sampleFile } = installedBridgeFiles();
+    const secret = readPairingSecret(pairingFile, IS_WIN);
     const installHash = createHash("sha256").update(fs.realpathSync(__dirname)).digest("hex");
-    const ipcPath = resolveIpcPath(port);
+    const ipcPath = resolveIpcPath(port, installHash, secret);
     const pairing = bindFile(pairingFile, "/run/bridge-pairing/secret");
     const sample = bindFile(sampleFile, "/share/hello.txt");
 
@@ -510,7 +688,8 @@ function startBridge(docker, port, image) {
         try {
             spawnSync(docker, ["--context", CONTEXT, "rm", "-f", target], {
                 stdio: "ignore",
-                timeout: 4000
+                timeout: 4000,
+                windowsHide: true
             });
         } catch {}
     }
@@ -528,7 +707,9 @@ function startBridge(docker, port, image) {
         if (ipcServer) {
             ipcServer.close();
             ipcServer = null;
-            try { unlinkVerifiedSocket(ipcPath); } catch {}
+            if (!IS_WIN) {
+                try { unlinkVerifiedSocket(ipcPath); } catch {}
+            }
         }
         for (const { sock } of secondaries.values()) sock.destroy();
         secondaries.clear();
@@ -557,7 +738,7 @@ function startBridge(docker, port, image) {
         const dockerArgs = ["--context", CONTEXT, "run", "--rm", "-i", "--init", "--pull=never",
             "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m",
-            "--cpus", "1", "--log-driver", "none", "--user", process.getuid() + ":" + process.getgid(),
+            "--cpus", "1", "--log-driver", "none", "--user", containerUserArg(),
             "--mount", pairing, "--mount", sample, image];
 
         const server = net.createServer(socket => {
@@ -582,7 +763,7 @@ function startBridge(docker, port, image) {
             preUpgradeTimer.unref();
 
             const relay = spawn(docker, ["--context", CONTEXT, "exec", "-i", name, "node", "-e", relayCode],
-                { stdio: ["pipe", "pipe", "ignore"] });
+                { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
             let relayKillTimer = null;
             relay.once("error", () => socket.destroy());
             relay.once("close", () => {
@@ -630,13 +811,15 @@ function startBridge(docker, port, image) {
             containerName = name;
             mode = "primary";
 
-            try {
-                unlinkVerifiedSocket(ipcPath);
-            } catch (err) {
-                console.error(err.message);
-                process.exitCode = 1;
-                shutdown(false);
-                return;
+            if (!IS_WIN) {
+                try {
+                    unlinkVerifiedSocket(ipcPath);
+                } catch (err) {
+                    console.error(err.message);
+                    process.exitCode = 1;
+                    shutdown(false);
+                    return;
+                }
             }
 
             ipcServer = net.createServer(sock => {
@@ -701,17 +884,21 @@ function startBridge(docker, port, image) {
                 process.exitCode = 1;
                 shutdown(false);
             });
-            ipcServer.listen(ipcPath, () => {
-                try {
-                    fs.chmodSync(ipcPath, 0o600);
-                } catch {
-                    console.error("Could not enforce 0600 permissions on local bridge IPC socket.");
-                    process.exitCode = 1;
-                    shutdown(false);
+            ipcServer.listen(
+                IS_WIN ? { path: ipcPath, readableAll: false, writableAll: false } : ipcPath,
+                () => {
+                    if (IS_WIN) return;
+                    try {
+                        fs.chmodSync(ipcPath, 0o600);
+                    } catch {
+                        console.error("Could not enforce 0600 permissions on local bridge IPC socket.");
+                        process.exitCode = 1;
+                        shutdown(false);
+                    }
                 }
-            });
+            );
 
-            main = spawn(docker, dockerArgs, { stdio: ["pipe", "pipe", "inherit"] });
+            main = spawn(docker, dockerArgs, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
             main.once("error", () => { process.exitCode = 1; shutdown(false); });
             main.once("close", code => {
                 containerName = null;
@@ -773,10 +960,12 @@ function startBridge(docker, port, image) {
 
         function attemptConnect(n) {
             if (stopping) return;
-            const stat = fs.lstatSync(ipcPath, { throwIfNoEntry: false });
-            if (!stat?.isSocket() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
-                scheduleRetry(n % 4 === 3, n);
-                return;
+            if (!IS_WIN) {
+                const stat = fs.lstatSync(ipcPath, { throwIfNoEntry: false });
+                if (!stat?.isSocket() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) {
+                    scheduleRetry(n % 4 === 3, n);
+                    return;
+                }
             }
 
             const sock = net.createConnection(ipcPath);
@@ -936,17 +1125,27 @@ function startBridge(docker, port, image) {
     becomePrimary(false);
 }
 
-try {
-    const args = process.argv.slice(2);
-    if (args.length === 1 && args[0] === "--docker-path") {
-        console.log(localDocker());
-    } else if (args.length === 2 && ["24651", "24652"].includes(args[0]) &&
-        /^sha256:[0-9a-f]{64}$/.test(args[1]) && process.getuid() !== 0) {
-        startBridge(localDocker(), ...args);
-    } else {
-        throw new Error("Invalid bridge configuration. Use the installer as a regular user.");
+if (require.main === module) {
+    try {
+        const args = process.argv.slice(2);
+        if (args.length === 1 && args[0] === "--docker-path") {
+            console.log(localDocker());
+        } else if (args.length === 2 && ["24651", "24652"].includes(args[0]) &&
+            /^sha256:[0-9a-f]{64}$/.test(args[1]) && (IS_WIN || process.getuid() !== 0)) {
+            startBridge(localDocker(), ...args);
+        } else {
+            throw new Error("Invalid bridge configuration. Use the installer as a regular user.");
+        }
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 2;
     }
-} catch (error) {
-    console.error(error.message);
-    process.exitCode = 2;
 }
+
+module.exports = {
+    isLocalDockerHost,
+    dockerCandidates,
+    deriveWindowsPipePath,
+    containerUserArg,
+    bindFile
+};

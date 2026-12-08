@@ -50,8 +50,23 @@ function checkTestPort() {
     });
 }
 
+function findListeningPid(tcpPort) {
+    if (process.platform === "win32") {
+        const winDir = process.env.SystemRoot || process.env.WINDIR;
+        const psBin = path.win32.join(winDir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+        const ps = `(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ${Number(tcpPort)} -State Listen | Select-Object -First 1 -ExpandProperty OwningProcess)`;
+        const out = execFileSync(psBin, ["-NoProfile", "-NonInteractive", "-Command", ps], {
+            encoding: "utf8",
+            windowsHide: true
+        }).trim();
+        return Number(out.split(/\s+/)[0]);
+    }
+    return Number(execFileSync("lsof", ["-nP", "-t", `-iTCP:${tcpPort}`, "-sTCP:LISTEN"], { encoding: "utf8" }).trim().split(/\s+/)[0]);
+}
+
 function fixtureDirs(baseDir, secret) {
-    const appDir = path.join(baseDir, 'app, "local"');
+    const folderName = process.platform === "win32" ? "app, (local)" : 'app, "local"';
+    const appDir = path.join(baseDir, folderName);
     const pairing = path.join(appDir, "pairing");
     const sample = path.join(appDir, "sample");
     fs.mkdirSync(appDir, { mode: 0o700 });
@@ -208,7 +223,7 @@ function checkDockerSettings() {
     assert.deepEqual(container.HostConfig.CapDrop, ["ALL"]);
     assert.ok(container.HostConfig.SecurityOpt.includes("no-new-privileges"));
     assert.equal(container.HostConfig.LogConfig.Type, "none");
-    assert.equal(container.Config.User, process.getuid() + ":" + process.getgid());
+    assert.equal(container.Config.User, process.platform === "win32" ? "1000:1000" : process.getuid() + ":" + process.getgid());
     assert.equal(Object.keys(container.HostConfig.PortBindings ?? {}).length, 0);
     assert.deepEqual(container.Mounts.map(({ Destination, RW, Type }) => [Destination, RW, Type]).sort(), [
         ["/run/bridge-pairing/secret", false, "bind"],
@@ -344,7 +359,7 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         toolError(await call({ task: "Sample question", projectRoot: "/example" }), /Use only task/);
         toolError(await call({ task: "Sample question", model: "bad\nmodel" }), /valid single-line model/);
         toolError(await call({ task: "Sample question", reasoning: "turbo" }), /reasoning must be one of/);
-        if (!image) {
+        if (!image && process.platform !== "win32") {
             fs.unlinkSync(paths.sampleFile);
             fs.symlinkSync(SAMPLE, paths.sampleFile);
             toolError(await call({ task: "Sample question", filePaths: ["hello.txt"] }), /public sample is unavailable/);
@@ -508,7 +523,7 @@ if (image) {
         assert.deepEqual(t2.tools.map(x => x.name), [TOOL]);
 
         // Determine which process won port 24652 as Primary and which is Secondary.
-        const listenerPid = Number(execFileSync("lsof", ["-nP", "-t", `-iTCP:${PORT}`, "-sTCP:LISTEN"], { encoding: "utf8" }).trim().split(/\s+/)[0]);
+        const listenerPid = findListeningPid(PORT);
         const primaryProc = p1.pid === listenerPid ? p1 : p2;
         const secondaryProc = p1.pid === listenerPid ? p2 : p1;
         const secondaryClient = p1.pid === listenerPid ? c2 : c1;
@@ -538,7 +553,7 @@ if (image) {
         try { execDocker("rm", "-f", primaryContainerId); } catch {}
         const toolsAfterFailover = await secondaryClient.request("tools/list");
         assert.deepEqual(toolsAfterFailover.tools.map(x => x.name), [TOOL]);
-        const newListenerPid = Number(execFileSync("lsof", ["-nP", "-t", `-iTCP:${PORT}`, "-sTCP:LISTEN"], { encoding: "utf8" }).trim().split(/\s+/)[0]);
+        const newListenerPid = findListeningPid(PORT);
         assert.equal(newListenerPid, secondaryProc.pid);
     });
 }
