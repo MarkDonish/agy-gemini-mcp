@@ -1,4 +1,4 @@
-# Gemini Web Bridge
+# agy-gemini MCP
 
 在 **Antigravity App** 或支持同一插件发现机制的 **Antigravity Prism** 中输入 `/gemini <任务>`，通过隔离的 MCP 把指定任务交给 Chrome 中已登录的网页版 Gemini，再把本轮回复带回 Antigravity。适合咨询、方案复核和第二意见，默认每条发送前都由你审阅。
 
