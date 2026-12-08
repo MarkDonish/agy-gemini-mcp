@@ -9,7 +9,7 @@
     const stopSelector = 'button.stop-button, button[aria-label*="Stop" i], button[aria-label*="停止"]';
     const accountSelector = '[aria-label*="Google Account" i], [aria-label*="Google 帐号"], [aria-label*="Google 账号"], [aria-label*="Google 帳戶"]';
     const attachmentSelector = 'file-preview, uploader-file-preview, attachment-preview, .attachment-chip, .file-preview, .upload-preview, [data-test-id*="file-preview"], [aria-label*="Remove file" i], [aria-label*="Remove attachment" i], [aria-label*="移除文件"], [aria-label*="移除附件"]';
-    const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label*="複製回覆"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"]';
+    const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label="Copy" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label="复制"], button[aria-label*="複製回覆"], button[aria-label="複製"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"]';
     const errorSelector = '[role="alert"], .generation-error, .response-error, [data-test-id="response-error"], [data-test-id="generation-stopped"]';
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const STORAGE_KEY = 'agyBridgeAutoSend';
@@ -166,6 +166,15 @@
         const body = turn.matches('message-content') ? turn : turn.querySelector('message-content, .model-response-text');
         return body?.innerText.trim() || '';
     }
+    function queryTextOf(userTurn) {
+        if (!userTurn) return '';
+        const lines = [...userTurn.querySelectorAll('.query-text-line')];
+        if (lines.length) return lines.map(el => el.innerText).join('\n');
+        const container = userTurn.querySelector('.query-text, .query-content') || userTurn;
+        const clone = container.cloneNode(true);
+        clone.querySelectorAll('.cdk-visually-hidden, .sr-only').forEach(el => el.remove());
+        return clone.innerText || clone.textContent || '';
+    }
     function stripLeadingSpeakerPrefix(text) {
         return text.replace(/^(?:you\s+said|你说|你說)\s*[:：]?\s*/i, '');
     }
@@ -222,8 +231,8 @@
             assertContext(req, false);
             const userTurns = queries();
             const userTurn = userTurns[priorQueries];
-            const displayedQuery = userTurn?.querySelector('.query-text, .query-content') || userTurn;
-            const matched = !!displayedQuery && matchesPrompt(displayedQuery.innerText, req.prompt);
+            const displayedText = queryTextOf(userTurn);
+            const matched = !!displayedText && matchesPrompt(displayedText, req.prompt);
             if (allocatedUrl && allocatedUrl !== location.href) throw new Error('等待确认新会话期间页面再次改变。');
             if (location.href !== req.url) {
                 if (!isNewChatUrl(req.url) || isNewChatUrl(location.href) || accountSlot(req.url) !== accountSlot(location.href) ||
@@ -247,7 +256,7 @@
             if ([...turn.querySelectorAll(errorSelector)].some(visible)) throw new Error('Gemini 报告生成出错，已放弃答复。');
             const text = cleanResponse(turn);
             const finished = !streaming && [...turn.querySelectorAll(completedSelector)].some(el =>
-                visible(el) && !el.closest('pre, code, code-block, .code-block'));
+                visible(el) && !el.closest('pre, code, code-block, .code-block, .code-block-decoration, [class*="code-block"]'));
             if (finished && text && text === lastText) {
                 if (++stable >= 4) return text;
             } else {
