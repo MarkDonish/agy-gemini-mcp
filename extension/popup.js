@@ -12,7 +12,7 @@
     const VALID_REASONING = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'current']);
 
     const modelRadios = [...document.querySelectorAll('input[name="model"]')];
-    const segButtons = [...document.querySelectorAll('#reasoningGroup .seg-btn')];
+    const reasoningRadios = [...document.querySelectorAll('input[name="reasoning"]')];
     const keepCurrentReasoning = document.getElementById('keepCurrentReasoning');
     const autoSendToggle = document.getElementById('autoSendToggle');
     const activeSummary = document.getElementById('activeSummary');
@@ -20,6 +20,7 @@
     const saveState = document.getElementById('saveState');
     const resetBtn = document.getElementById('resetBtn');
 
+    let busy = false;
     let state = {
         model: DEFAULT_MODEL,
         reasoning: DEFAULT_REASONING,
@@ -56,21 +57,24 @@
     }
 
     function render() {
-        for (const radio of modelRadios) {
-            radio.checked = radio.value === state.model;
-        }
         const isCurrentReasoning = state.reasoning === 'current';
         const isAutoModel = state.model === 'Auto';
-        keepCurrentReasoning.checked = isCurrentReasoning;
-        keepCurrentReasoning.disabled = isAutoModel;
 
-        for (const btn of segButtons) {
-            const selected = !isCurrentReasoning && btn.dataset.value === state.reasoning;
-            btn.setAttribute('aria-checked', selected ? 'true' : 'false');
-            btn.disabled = isCurrentReasoning || isAutoModel;
+        for (const radio of modelRadios) {
+            radio.checked = radio.value === state.model;
+            radio.disabled = busy;
+        }
+        keepCurrentReasoning.checked = isCurrentReasoning;
+        keepCurrentReasoning.disabled = busy || isAutoModel;
+
+        for (const radio of reasoningRadios) {
+            radio.checked = !isCurrentReasoning && radio.value === state.reasoning;
+            radio.disabled = busy || isCurrentReasoning || isAutoModel;
         }
 
         autoSendToggle.checked = state.autoSend;
+        autoSendToggle.disabled = busy;
+        resetBtn.disabled = busy;
 
         if (isAutoModel) {
             activeSummary.textContent = 'Auto';
@@ -87,22 +91,36 @@
         }
     }
 
-    async function persist(patch, label = '已保存') {
+    async function readDurableState() {
+        const stored = await chrome.storage.local.get([AUTO_SEND_KEY, MODEL_KEY, REASONING_KEY]);
+        state.model = normalizeModel(stored[MODEL_KEY]);
+        state.reasoning = normalizeReasoning(stored[REASONING_KEY]);
+        if (state.reasoning !== 'current') state.lastActiveReasoning = state.reasoning;
+        state.autoSend = stored[AUTO_SEND_KEY] === true;
+    }
+
+    async function persist(patch, nextState, label = '已保存') {
+        if (busy) return;
+        busy = true;
+        saveState.textContent = '正在保存…';
+        render();
         try {
             await chrome.storage.local.set(patch);
+            Object.assign(state, nextState);
+            if (state.reasoning !== 'current') state.lastActiveReasoning = state.reasoning;
             saveState.textContent = label + ' · ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
         } catch {
-            saveState.textContent = '保存失败，请重新加载扩展';
+            try { await readDurableState(); } catch {}
+            saveState.textContent = '保存失败，已恢复已保存状态';
+        } finally {
+            busy = false;
+            render();
         }
     }
 
     async function load() {
         try {
-            const stored = await chrome.storage.local.get([AUTO_SEND_KEY, MODEL_KEY, REASONING_KEY]);
-            state.model = normalizeModel(stored[MODEL_KEY]);
-            state.reasoning = normalizeReasoning(stored[REASONING_KEY]);
-            if (state.reasoning !== 'current') state.lastActiveReasoning = state.reasoning;
-            state.autoSend = stored[AUTO_SEND_KEY] === true;
+            await readDurableState();
             saveState.textContent = '配置实时生效';
         } catch {
             saveState.textContent = '读取配置失败，使用默认值';
@@ -113,48 +131,39 @@
     for (const radio of modelRadios) {
         radio.addEventListener('change', () => {
             if (!radio.checked) return;
-            state.model = normalizeModel(radio.value);
-            render();
-            persist({ [MODEL_KEY]: state.model }, '已更新默认模型');
+            const model = normalizeModel(radio.value);
+            persist({ [MODEL_KEY]: model }, { model }, '已更新默认模型');
         });
     }
 
-    for (const btn of segButtons) {
-        btn.addEventListener('click', () => {
-            if (btn.disabled) return;
-            state.reasoning = normalizeReasoning(btn.dataset.value);
-            state.lastActiveReasoning = state.reasoning;
-            render();
-            persist({ [REASONING_KEY]: state.reasoning }, '已更新推理强度');
+    for (const radio of reasoningRadios) {
+        radio.addEventListener('change', () => {
+            if (!radio.checked) return;
+            const reasoning = normalizeReasoning(radio.value);
+            persist({ [REASONING_KEY]: reasoning }, { reasoning }, '已更新推理强度');
         });
     }
 
     keepCurrentReasoning.addEventListener('change', () => {
-        if (keepCurrentReasoning.checked) {
-            state.reasoning = 'current';
-        } else {
-            state.reasoning = state.lastActiveReasoning || DEFAULT_REASONING;
-        }
-        render();
-        persist({ [REASONING_KEY]: state.reasoning }, '已更新推理强度');
+        const reasoning = keepCurrentReasoning.checked ? 'current' : (state.lastActiveReasoning || DEFAULT_REASONING);
+        persist({ [REASONING_KEY]: reasoning }, { reasoning }, '已更新推理强度');
     });
 
     autoSendToggle.addEventListener('change', () => {
-        state.autoSend = autoSendToggle.checked;
-        render();
-        persist({ [AUTO_SEND_KEY]: state.autoSend }, state.autoSend ? '已开启自动发送' : '已切回审阅模式');
+        const autoSend = autoSendToggle.checked;
+        persist({ [AUTO_SEND_KEY]: autoSend }, { autoSend }, autoSend ? '已开启自动发送' : '已切回审阅模式');
     });
 
     resetBtn.addEventListener('click', () => {
-        state.model = DEFAULT_MODEL;
-        state.reasoning = DEFAULT_REASONING;
-        state.lastActiveReasoning = DEFAULT_REASONING;
-        render();
-        persist({ [MODEL_KEY]: DEFAULT_MODEL, [REASONING_KEY]: DEFAULT_REASONING }, '已恢复默认 (Neon · xHigh)');
+        persist(
+            { [MODEL_KEY]: DEFAULT_MODEL, [REASONING_KEY]: DEFAULT_REASONING },
+            { model: DEFAULT_MODEL, reasoning: DEFAULT_REASONING },
+            '已恢复默认 (Neon · xHigh)'
+        );
     });
 
     chrome.storage.onChanged.addListener((changes, area) => {
-        if (area !== 'local') return;
+        if (area !== 'local' || busy) return;
         let touched = false;
         if (AUTO_SEND_KEY in changes) {
             state.autoSend = changes[AUTO_SEND_KEY].newValue === true;

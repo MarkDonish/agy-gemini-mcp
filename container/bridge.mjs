@@ -25,8 +25,20 @@ if (!hex(secret)) throw new Error("Invalid local pairing configuration.");
 if (![4545, 24652].includes(PORT)) throw new Error("Invalid local bridge port.");
 
 const proof = text => createHmac("sha256", secret).update(text).digest("hex");
+const frameMac = (key, seq, payload) => createHmac("sha256", key).update(`${seq}:${payload}`).digest("hex");
 function matchesProof(expected, actual) {
     return hex(actual) && timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(actual, "hex"));
+}
+function sendAuth(socket, body, callback) {
+    const session = socket?.bridgeSession;
+    if (!session || socket.readyState !== WebSocket.OPEN) {
+        callback?.(new Error("Bridge session is not open."));
+        return;
+    }
+    const seq = ++session.s2cSeq;
+    const payload = JSON.stringify(body);
+    const mac = frameMac(session.s2cKey, seq, payload);
+    socket.send(JSON.stringify({ seq, payload, mac }), callback);
 }
 
 let browserSocket = null;
@@ -85,8 +97,14 @@ wss.on("connection", socket => {
             if (usedNonces.size >= 1024) usedNonces.delete(usedNonces.values().next().value);
             usedNonces.add(nonce);
             clearTimeout(handshakeTimer);
+            socket.bridgeSession = {
+                s2cKey: proof("s2c:" + nonce + ":" + challenge),
+                c2sKey: proof("c2s:" + nonce + ":" + challenge),
+                s2cSeq: 0,
+                c2sSeq: 0
+            };
             browserSocket = socket;
-            socket.send(JSON.stringify({ type: "ready" }));
+            sendAuth(socket, { type: "ready" });
             return;
         }
         socket.close(1008, "Pairing rejected");
@@ -106,11 +124,24 @@ wss.on("connection", socket => {
             pair(message);
             return;
         }
-        if (!pending || message?.id !== pending.id) return;
-        if (typeof message.error === "string" && message.error) {
-            settleRequest(new Error(message.error.slice(0, 300)));
-        } else if (typeof message.reply === "string" && message.reply.trim()) {
-            settleRequest(null, message.reply);
+        const session = socket.bridgeSession;
+        if (!session || !message || typeof message !== "object" ||
+            !Number.isInteger(message.seq) || message.seq !== session.c2sSeq + 1 ||
+            typeof message.payload !== "string" ||
+            !matchesProof(frameMac(session.c2sKey, message.seq, message.payload), message.mac)) {
+            socket.close(1008, "Frame authentication failed");
+            return;
+        }
+        session.c2sSeq = message.seq;
+        let body;
+        try { body = JSON.parse(message.payload); }
+        catch { socket.close(1008, "Invalid frame payload"); return; }
+        if (!pending || body?.id !== pending.id) return;
+        if (body.cancelled === true) return;
+        if (typeof body.error === "string" && body.error) {
+            settleRequest(new Error(body.error.slice(0, 300)));
+        } else if (typeof body.reply === "string" && body.reply.trim()) {
+            settleRequest(null, body.reply);
         } else {
             settleRequest(new Error("The browser returned an invalid response."));
         }
@@ -198,11 +229,13 @@ function callBrowserTab(payload, signal) {
         }, 10 * 60_000);
         const onAbort = () => {
             settleRequest(new Error("Antigravity cancelled this request. Check Gemini for any message already sent."));
-            socket.close(1000, "MCP request cancelled");
+            if (socket.readyState === WebSocket.OPEN) {
+                sendAuth(socket, { type: "cancel", id });
+            }
         };
         pending = { id, resolve, reject, timer, signal, onAbort };
         signal.addEventListener("abort", onAbort, { once: true });
-        socket.send(JSON.stringify({
+        sendAuth(socket, {
             type: "prompt",
             id,
             prompt: payload.prompt,
@@ -210,7 +243,7 @@ function callBrowserTab(payload, signal) {
             reasoning: payload.reasoning,
             modelExplicit: payload.modelExplicit,
             reasoningExplicit: payload.reasoningExplicit
-        }), error => {
+        }, error => {
             if (error && pending?.id === id) settleRequest(new Error("Could not reach the paired Gemini tab."));
         });
     });

@@ -70,10 +70,10 @@
         <span class="section-hint">Thinking level</span>
       </div>
       <div class="segment" id="reasoningGroup" role="radiogroup" aria-label="默认推理强度">
-        <button type="button" class="seg-btn" data-value="low" role="radio" aria-checked="false">Low</button>
-        <button type="button" class="seg-btn" data-value="medium" role="radio" aria-checked="false">Medium</button>
-        <button type="button" class="seg-btn" data-value="high" role="radio" aria-checked="false">High</button>
-        <button type="button" class="seg-btn" data-value="xhigh" role="radio" aria-checked="false">xHigh</button>
+        <label class="seg-opt"><input type="radio" name="reasoning" value="low"><span>Low</span></label>
+        <label class="seg-opt"><input type="radio" name="reasoning" value="medium"><span>Medium</span></label>
+        <label class="seg-opt"><input type="radio" name="reasoning" value="high"><span>High</span></label>
+        <label class="seg-opt"><input type="radio" name="reasoning" value="xhigh"><span>xHigh</span></label>
       </div>
       <div class="sub-row">
         <label class="check-row">
@@ -88,7 +88,7 @@
       <label class="toggle-row">
         <span>
           <span class="section-title">自动发送模式</span>
-          <span class="option-desc">关闭时每次发送前弹出审阅确认；与网页顶部按钮实时同步</span>
+          <span class="option-desc">关闭时每次发送前弹出审阅确认；与网页顶部按钮实时同步。开启后会直接发送给当前 Gemini 会话，敏感或跨项目任务建议保留审阅或新建对话。</span>
         </span>
         <input type="checkbox" id="autoSendToggle" class="switch">
       </label>

@@ -184,24 +184,52 @@ body {
   background: var(--seg-bg);
 }
 
-.seg-btn {
-  border: 0;
+.seg-opt {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 6px;
-  padding: 6px 4px;
-  background: transparent;
-  color: var(--text);
-  font: 600 12px/1.2 inherit;
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
 }
 
-.seg-btn[aria-checked="true"] {
+.seg-opt input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  pointer-events: none;
+}
+
+.seg-opt span {
+  display: block;
+  width: 100%;
+  text-align: center;
+  padding: 6px 4px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text);
+}
+
+.seg-opt:has(input:checked) {
   background: var(--card);
-  color: var(--accent);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 
-.seg-btn:disabled {
+.seg-opt:has(input:checked) span {
+  color: var(--accent);
+}
+
+.seg-opt:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.seg-opt:has(input:disabled) {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -349,7 +377,10 @@ body {
   color: var(--text);
   border-radius: 7px;
   padding: 4px 8px;
-  font: 600 11px/1.2 inherit;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
   cursor: pointer;
 }
 

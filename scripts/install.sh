@@ -24,17 +24,41 @@ config="$install_home/.gemini/config"
 destinations=("$support/AntigravityGeminiBridge" "$config/plugins/gemini-web-bridge" "$config/skills/gemini")
 marker='.gemini-web-bridge-install'
 
+node_bin="$(command -v node || true)"
+[[ "$node_bin" = /* && -f "$node_bin" && -x "$node_bin" ]] || die 'Node.js 22 or newer must be available on PATH.'
+node_bin="$("$node_bin" -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1); console.log(process.execPath)')" ||
+    die 'Node.js 22 or newer is required.'
+[[ "$node_bin" = /* && -f "$node_bin" && -x "$node_bin" ]] || die 'Could not resolve the installed Node.js executable.'
+
 owned_install() {
     [[ -d "$1" && -O "$1" && ! -L "$1" && -f "$1/$marker" && -O "$1/$marker" && ! -L "$1/$marker" ]] &&
         cmp -s "$1/$marker" <(printf '%s\n' 'gemini-web-bridge-mcp-v1')
 }
 
 check_parents() {
-    local dir
-    for dir in "$install_home/Library" "$support" "$install_home/.gemini" "$config" "$config/plugins" "$config/skills"; do
-        [[ ! -L "$dir" ]] || die 'An install parent is a symbolic link.'
-        [[ ! -e "$dir" || ( -d "$dir" && -O "$dir" ) ]] || die 'An install parent is unavailable or belongs to another user.'
-    done
+    "$node_bin" - "$install_home" "$support" "$config" <<'NODE' || exit 1
+const fs = require("node:fs");
+const path = require("node:path");
+const [installHome, support, config] = process.argv.slice(2);
+const uid = process.getuid();
+const paths = [
+    installHome,
+    path.dirname(support),
+    support,
+    path.dirname(config),
+    config,
+    path.join(config, "plugins"),
+    path.join(config, "skills")
+];
+for (const dir of paths) {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (stat.isSymbolicLink() || !stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o022) !== 0) {
+        console.error(`Unsafe install parent (${dir}). It must be a user-owned, non-symlink directory not writable by group or others.`);
+        process.exit(1);
+    }
+}
+NODE
 }
 
 check_destinations() {
@@ -50,11 +74,6 @@ check_destinations() {
     done
 }
 
-node_bin="$(command -v node || true)"
-[[ "$node_bin" = /* && -f "$node_bin" && -x "$node_bin" ]] || die 'Node.js 22 or newer must be available on PATH.'
-node_bin="$("$node_bin" -e 'if (Number(process.versions.node.split(".")[0]) < 22) process.exit(1); console.log(process.execPath)')" ||
-    die 'Node.js 22 or newer is required.'
-[[ "$node_bin" = /* && -f "$node_bin" && -x "$node_bin" ]] || die 'Could not resolve the installed Node.js executable.'
 docker_bin="$("$node_bin" "$repo/host/host-bridge.cjs" --docker-path)"
 "$docker_bin" --context desktop-linux info >/dev/null 2>&1 || die 'Start Docker Desktop and wait for its local engine.'
 check_parents
@@ -69,7 +88,8 @@ if (( dry_run )); then
 fi
 
 mkdir -p -- "$support" "$config/plugins" "$config/skills"
-lock="$support/.gemini-web-bridge.lock"
+check_parents
+lock="$config/.gemini-web-bridge.lock"
 mkdir -- "$lock" 2>/dev/null || die 'Another bridge install or uninstall holds the installation lock.'
 stages=("" "" "")
 committing=0
@@ -104,7 +124,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-check_parents
 check_destinations
 
 for i in 0 1 2; do
@@ -156,13 +175,23 @@ if (fs.existsSync(installed)) {
     const parent = path.join(installed, "pairing");
     const file = path.join(parent, "secret");
     const folder = fs.lstatSync(parent, { throwIfNoEntry: false });
-    const state = folder?.isDirectory() && folder.uid === process.getuid() && (folder.mode & 0o022) === 0
-        ? fs.lstatSync(file, { throwIfNoEntry: false }) : null;
-    if (!state?.isFile() || state.uid !== process.getuid() || state.nlink !== 1 ||
-        (state.mode & 0o777) !== 0o600 || state.size > 65) {
-        throw new Error("The managed pairing file is invalid. Uninstall and reinstall to generate a new pair.");
+    if (!folder?.isDirectory() || folder.isSymbolicLink() || folder.uid !== process.getuid() || (folder.mode & 0o022) !== 0) {
+        throw new Error("The managed pairing directory is invalid. Uninstall and reinstall to generate a new pair.");
     }
-    secret = fs.readFileSync(file, { encoding: "utf8", flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW }).trim();
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    let fd;
+    try { fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); }
+    catch { throw new Error("Could not open the managed pairing file. Uninstall and reinstall to generate a new pair."); }
+    try {
+        const state = fs.fstatSync(fd);
+        if (!state.isFile() || state.uid !== process.getuid() || state.nlink !== 1 ||
+            (state.mode & 0o777) !== 0o600 || state.size > 65) {
+            throw new Error("The managed pairing file is invalid. Uninstall and reinstall to generate a new pair.");
+        }
+        secret = fs.readFileSync(fd, { encoding: "utf8" }).trim();
+    } finally {
+        fs.closeSync(fd);
+    }
 } else {
     secret = randomBytes(32).toString("hex");
 }
@@ -227,7 +256,8 @@ check_destinations
 committing=1
 for i in 0 1 2; do
     dir="${destinations[$i]}"
-    if [[ -e "$dir" ]]; then mv -- "$dir" "${stages[$i]}/old"; fi
+    if [[ -e "$dir" || -L "$dir" ]]; then mv -- "$dir" "${stages[$i]}/old"; fi
+    [[ ! -e "$dir" && ! -L "$dir" ]] || die "Destination reappeared before swap: ${dir##*/}"
     mv -- "${stages[$i]}/new" "$dir"
 done
 committed=1

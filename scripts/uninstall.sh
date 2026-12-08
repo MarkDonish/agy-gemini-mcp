@@ -21,12 +21,16 @@ support="$install_home/Library/Application Support"
 config="$install_home/.gemini/config"
 marker='.gemini-web-bridge-install'
 
-for dir in "$install_home/Library" "$support" "$install_home/.gemini" "$config" "$config/plugins" "$config/skills"; do
+for dir in "$install_home" "$install_home/Library" "$support" "$install_home/.gemini" "$config" "$config/plugins" "$config/skills"; do
     [[ ! -L "$dir" ]] || die 'An install parent is a symbolic link.'
-    [[ ! -e "$dir" || ( -d "$dir" && -O "$dir" ) ]] || die 'An install parent is unavailable or belongs to another user.'
+    if [[ -e "$dir" ]]; then
+        [[ -d "$dir" && -O "$dir" ]] || die 'An install parent is unavailable or belongs to another user.'
+        mode="$(/usr/bin/stat -f '%Lp' "$dir")"
+        (( (8#$mode & 8#022) == 0 )) || die 'An install parent is writable by group or others.'
+    fi
 done
-if (( ! dry_run )) && [[ -d "$support" ]]; then
-    lock="$support/.gemini-web-bridge.lock"
+if (( ! dry_run )) && [[ -d "$config" ]]; then
+    lock="$config/.gemini-web-bridge.lock"
     mkdir -- "$lock" 2>/dev/null || die 'Another bridge install or uninstall holds the installation lock.'
     trap 'rmdir -- "$lock"' EXIT
     trap 'exit 130' INT
