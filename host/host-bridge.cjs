@@ -140,8 +140,10 @@ function startBridge(docker, port, image) {
     process.stdin.once("end", shutdown);
     process.stdin.on("error", shutdown);
     process.stdout.on("error", shutdown);
-    server.once("error", () => {
-        console.error("Could not listen on the configured loopback port.");
+    server.once("error", error => {
+        console.error(error?.code === "EADDRINUSE"
+            ? `Port 127.0.0.1:${port} is already in use by another Antigravity / agy session. Close the other bridge process or refresh MCP Servers in this window.`
+            : "Could not listen on the configured loopback port.");
         process.exitCode = 1;
         shutdown();
     });
