@@ -2,11 +2,12 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "gemini-web-bridge",
   "displayName": "Web Gemini Bridge",
-  "version": "2.3.0",
-  "description": "Connect Antigravity App and compatible Prism builds to web Gemini through an isolated local MCP.",
+  "version": "2.4.0",
+  "description": "Connect Antigravity App and compatible Prism builds to web Gemini through an isolated local MCP (defaults to Gemini 4 Neon + highest reasoning).",
   "license": "GPL-3.0-or-later",
   "suggestedPrompts": [
     "/gemini 用中文解释二分查找的基本思路",
+    "/gemini 用 4 Hydrogen 快速总结常见排序算法对比",
     "/gemini Explain the trade-offs between breadth-first and depth-first search"
   ]
 }

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Antigravity · Gemini Web Bridge",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "连接 Antigravity 与网页版 Gemini，支持逐次审阅和自动发送。 Connect Antigravity to web Gemini.",
   "permissions": ["storage"],
   "content_scripts": [

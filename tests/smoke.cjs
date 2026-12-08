@@ -218,6 +218,8 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
             toolError(await call({ task: "Sample question", filePaths }), /Only the optional public sample/);
         }
         toolError(await call({ task: "Sample question", projectRoot: "/example" }), /Use only task/);
+        toolError(await call({ task: "Sample question", model: "bad\nmodel" }), /valid single-line model/);
+        toolError(await call({ task: "Sample question", reasoning: "turbo" }), /reasoning must be one of/);
         if (!image) {
             const mountedSample = path.join(directory, "sample", "hello.txt");
             fs.unlinkSync(mountedSample);
@@ -230,11 +232,23 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         const response = call({ task: "Sample question", filePaths: ["hello.txt"] });
         const request = await prompt;
         assert.equal(request.type, "prompt");
+        assert.equal(request.model, "Gemini 4 Neon");
+        assert.equal(request.reasoning, "max");
+        assert.equal(request.reasoningExplicit, false);
         assert.equal(request.prompt, "Sample question\n\n--- hello.txt ---\n" + fs.readFileSync(SAMPLE, "utf8"));
         toolError(await call({ task: "Concurrent question" }), /already waiting/);
         send(browser, { id: "unrelated", reply: "ignored" });
         send(browser, { id: request.id, reply: "Synthetic Gemini response." });
         assert.deepEqual(await response, { content: [{ type: "text", text: "Synthetic Gemini response." }] });
+
+        const customPrompt = read(browser);
+        const customResponse = call({ task: "Custom model check", model: "4 Hydrogen", reasoning: "low" });
+        const customRequest = await customPrompt;
+        assert.equal(customRequest.model, "4 Hydrogen");
+        assert.equal(customRequest.reasoning, "low");
+        assert.equal(customRequest.reasoningExplicit, true);
+        send(browser, { id: customRequest.id, reply: "Custom model response." });
+        assert.deepEqual(await customResponse, { content: [{ type: "text", text: "Custom model response." }] });
     });
 
     await t.test("Disconnect aborts the request and a used nonce is rejected", async () => {

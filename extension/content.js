@@ -11,6 +11,10 @@
     const attachmentSelector = 'file-preview, uploader-file-preview, attachment-preview, .attachment-chip, .file-preview, .upload-preview, [data-test-id*="file-preview"], [aria-label*="Remove file" i], [aria-label*="Remove attachment" i], [aria-label*="移除文件"], [aria-label*="移除附件"]';
     const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label="Copy" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label="复制"], button[aria-label*="複製回覆"], button[aria-label="複製"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"]';
     const errorSelector = '[role="alert"], .generation-error, .response-error, [data-test-id="response-error"], [data-test-id="generation-stopped"]';
+    const modeTriggerSelector = 'button[aria-label*="mode picker" i], button[aria-label*="模式选择"], button[aria-label*="模型选择"], button[aria-label*="切换模式"], bard-mode-switcher button';
+    const modeMenuSelector = 'gem-menu[data-test-id="gem-mode-menu"], [data-test-id="bard-mode-popover-menu"]';
+    const DEFAULT_MODEL = 'Gemini 4 Neon';
+    const DEFAULT_REASONING = 'max';
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const STORAGE_KEY = 'agyBridgeAutoSend';
 
@@ -119,6 +123,7 @@
         assertContext(req);
         if (Date.now() >= req.expiresAt) throw new Error('审阅已超时。');
         if (!window.confirm('发送刚刚审阅的完整内容到此 Gemini 会话？\n\n' + location.origin + location.pathname + '\n' +
+            '目标模型：' + req.model + ' · 推理强度：' + req.reasoning + '\n' +
             (req.account || '请核对网页中当前已登录的账号。') + '\n请确认输入框为空且没有附件。')) throw new Error('用户取消了发送。');
         if (Date.now() >= req.expiresAt) throw new Error('审阅已超时。');
     }
@@ -188,13 +193,137 @@
         return false;
     }
 
+    const isSelectedItem = el => !!el && (el.getAttribute('aria-checked') === 'true' || el.getAttribute('aria-selected') === 'true' || el.classList.contains('selected'));
+    const isLockedItem = el => {
+        if (!el) return true;
+        const tid = el.getAttribute('data-test-id') || '';
+        return /upsell/i.test(tid) || el.disabled === true || el.getAttribute('aria-disabled') === 'true';
+    };
+
+    function matchesModelOption(el, target) {
+        const hay = normalize(el.innerText || el.textContent || '').toLowerCase();
+        const raw = normalize(target).toLowerCase();
+        const stripped = raw.replace(/^gemini\s*/i, '');
+        if (!hay || !raw) return false;
+        if (hay.includes(raw) || (stripped && hay.includes(stripped))) return true;
+        const tokens = stripped.split(/\s+/).filter(Boolean);
+        return tokens.length > 0 && tokens.every(tok => hay.includes(tok));
+    }
+
+    async function openModeMenu(req) {
+        assertContext(req);
+        let menu = visibleElement(modeMenuSelector);
+        if (menu) return menu;
+        const trigger = visibleElement(modeTriggerSelector);
+        if (!trigger) throw new Error('未找到 Gemini 模型选择器，请确认处于对话页或改用 model="current"。');
+        trigger.click();
+        for (let i = 0; i < 20; i++) {
+            await sleep(100);
+            assertContext(req);
+            menu = visibleElement(modeMenuSelector);
+            if (menu) return menu;
+        }
+        throw new Error('无法展开 Gemini 模型选择菜单。');
+    }
+
+    async function closeModeMenu() {
+        if (!visibleElement(modeMenuSelector)) return;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+        await sleep(150);
+        if (visibleElement(modeMenuSelector)) {
+            visibleElement(modeTriggerSelector)?.click();
+            await sleep(150);
+        }
+    }
+
+    async function ensureModelAndReasoning(req) {
+        const wantModel = (req.model || DEFAULT_MODEL).trim();
+        const wantReasoning = (req.reasoning || DEFAULT_REASONING).trim().toLowerCase();
+        if (wantModel.toLowerCase() === 'current' && wantReasoning === 'current') return;
+
+        let menu = await openModeMenu(req);
+        if (wantModel.toLowerCase() !== 'current') {
+            const modelItems = [...menu.querySelectorAll('gem-menu-item[role="menuitemradio"][data-test-id^="bard-mode-option-"]')].filter(visible);
+            const match = modelItems.find(el => matchesModelOption(el, wantModel));
+            if (!match) {
+                await closeModeMenu();
+                throw new Error('在 Gemini 模型菜单中未找到「' + wantModel + '」，请指定可用模型或改用 model="current"。');
+            }
+            if (isLockedItem(match)) {
+                await closeModeMenu();
+                throw new Error('当前 Gemini 账号未解锁模型「' + wantModel + '」，请改用其他模型或 model="current"。');
+            }
+            if (!isSelectedItem(match)) {
+                match.click();
+                await sleep(400);
+                assertContext(req);
+            }
+        }
+
+        if (wantReasoning !== 'current') {
+            menu = await openModeMenu(req);
+            const accordion = [...menu.querySelectorAll('gem-menu-item[role="menuitem"].expandable, gem-menu-item.expandable')]
+                .find(el => visible(el) && /thinking\s*level|思考|推理/i.test(normalize(el.innerText || el.textContent || '')));
+            if (!accordion) {
+                await closeModeMenu();
+                if (req.reasoningExplicit) throw new Error('当前所选模型不提供 Thinking level 推理强度调节。');
+                return;
+            }
+            const getLevelItems = m => [...m.querySelectorAll('gem-menu-item[role="menuitemradio"]')]
+                .filter(el => visible(el) && !(el.getAttribute('data-test-id') || '').startsWith('bard-mode-option-'));
+            let levels = getLevelItems(menu);
+            if (!levels.length) {
+                const clickTarget = accordion.querySelector('gem-menu-item-content, .label-container, .label') || accordion;
+                clickTarget.click();
+                for (let i = 0; i < 15; i++) {
+                    await sleep(100);
+                    assertContext(req);
+                    menu = visibleElement(modeMenuSelector) || menu;
+                    levels = getLevelItems(menu);
+                    if (levels.length) break;
+                }
+            }
+            const unlocked = levels.filter(el => !isLockedItem(el));
+            if (!unlocked.length) {
+                await closeModeMenu();
+                if (req.reasoningExplicit) throw new Error('未能读取到可用的推理强度档位。');
+                return;
+            }
+            let chosen = null;
+            if (wantReasoning === 'max') {
+                chosen = unlocked[unlocked.length - 1];
+            } else if (wantReasoning === 'high') {
+                chosen = unlocked.find(el => /\bhigh\b|extra\s*thorough|高/i.test(normalize(el.innerText))) || unlocked[unlocked.length - 1];
+            } else if (wantReasoning === 'medium') {
+                chosen = unlocked.find(el => /\bmedium\b|balanced|中/i.test(normalize(el.innerText)));
+            } else if (wantReasoning === 'low') {
+                chosen = unlocked.find(el => /\blow\b|fast|minimal|低/i.test(normalize(el.innerText))) || unlocked[0];
+            }
+            if (!chosen) {
+                await closeModeMenu();
+                throw new Error('在 Thinking level 中未找到推理强度档位：' + wantReasoning);
+            }
+            if (!isSelectedItem(chosen)) {
+                chosen.click();
+                await sleep(350);
+                assertContext(req);
+            }
+        }
+
+        await closeModeMenu();
+    }
+
     async function execute(req, skipReview = false) {
-        const editor = currentComposer(req);
+        let editor = currentComposer(req);
         if (editor.innerText.trim()) throw new Error('输入框已有草稿，请先处理草稿。');
         if (!skipReview) {
             review(req);
-            if (currentComposer(req) !== editor || editor.innerText.trim()) throw new Error('输入框或草稿已变更。');
+            editor = currentComposer(req);
+            if (editor.innerText.trim()) throw new Error('输入框或草稿已变更。');
         }
+        await ensureModelAndReasoning(req);
+        editor = currentComposer(req);
+        if (editor.innerText.trim()) throw new Error('切换模型后输入框出现意外内容，请手动检查。');
         const priorQueries = queries().length;
         const priorResponses = responses().length;
         putText(editor, req.prompt);
@@ -221,8 +350,8 @@
         }
         if (!sent) throw new Error('Gemini 发送按钮不可用，请手动检查草稿。');
 
-        const deadline = Date.now() + 240000;
-        const startDeadline = Date.now() + 60000;
+        const deadline = Date.now() + 480000;
+        const startDeadline = Date.now() + 90000;
         let allocatedUrl = '';
         let lastText = '';
         let stable = 0;
@@ -361,7 +490,20 @@
                 client.send(JSON.stringify({id: msg.id, error: '任务无效、超出长度限制，或当前会话正忙。'}));
                 return;
             }
-            const req = {id: msg.id, socket: client, prompt: msg.prompt, url: location.href, account: currentAccount(), expiresAt: Date.now() + 120000, working: false};
+            const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : DEFAULT_MODEL;
+            const reasoning = typeof msg.reasoning === 'string' && msg.reasoning.trim() ? msg.reasoning.trim().toLowerCase() : DEFAULT_REASONING;
+            const req = {
+                id: msg.id,
+                socket: client,
+                prompt: msg.prompt,
+                model,
+                reasoning,
+                reasoningExplicit: msg.reasoningExplicit === true,
+                url: location.href,
+                account: currentAccount(),
+                expiresAt: Date.now() + 120000,
+                working: false
+            };
             const dispatchAutomatically = await storedAutoSend();
             if (socket !== client || client.readyState !== WebSocket.OPEN) return;
             pending = req;

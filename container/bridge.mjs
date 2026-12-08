@@ -16,6 +16,9 @@ const PORT = Number(process.env.BRIDGE_PORT ?? 4545);
 const FILE_LIMIT = 16 * 1024;
 const TASK_LIMIT = 16_000;
 const PROMPT_LIMIT = 20_000;
+const DEFAULT_MODEL = "Gemini 4 Neon";
+const DEFAULT_REASONING = "max";
+const VALID_REASONING = new Set(["max", "high", "medium", "low", "current"]);
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const secret = fs.readFileSync(PAIRING_FILE, "utf8").trim();
 if (!hex(secret)) throw new Error("Invalid local pairing configuration.");
@@ -145,9 +148,10 @@ function readSample() {
     }
 }
 
-function preparePrompt(args) {
-    if (!args || Object.keys(args).some(key => key !== "task" && key !== "filePaths")) {
-        throw new Error("Use only task and optional filePaths.");
+function prepareRequest(args) {
+    const allowedKeys = new Set(["task", "filePaths", "model", "reasoning"]);
+    if (!args || Object.keys(args).some(key => !allowedKeys.has(key))) {
+        throw new Error("Use only task, optional filePaths, model, and reasoning.");
     }
     if (typeof args.task !== "string" || !args.task.trim() || args.task.length > TASK_LIMIT) {
         throw new Error(`Provide a nonempty task of up to ${TASK_LIMIT} characters.`);
@@ -156,12 +160,26 @@ function preparePrompt(args) {
     if (!Array.isArray(files) || files.length > 1 || files.some(name => name !== "hello.txt")) {
         throw new Error("Only the optional public sample hello.txt may be included.");
     }
+    let model = DEFAULT_MODEL;
+    if (args.model !== undefined) {
+        if (typeof args.model !== "string" || !args.model.trim() || args.model.length > 64 || /[\x00-\x1f\x7f]/.test(args.model)) {
+            throw new Error("Provide a valid single-line model name up to 64 characters, or omit it for the default.");
+        }
+        model = args.model.trim();
+    }
+    let reasoning = DEFAULT_REASONING;
+    if (args.reasoning !== undefined) {
+        if (typeof args.reasoning !== "string" || !VALID_REASONING.has(args.reasoning.trim().toLowerCase())) {
+            throw new Error("reasoning must be one of: max, high, medium, low, current.");
+        }
+        reasoning = args.reasoning.trim().toLowerCase();
+    }
     const prompt = files.length ? args.task + "\n\n--- hello.txt ---\n" + readSample() : args.task;
     if (prompt.length > PROMPT_LIMIT) throw new Error("The combined task and sample exceed 20000 characters.");
-    return prompt;
+    return { prompt, model, reasoning, reasoningExplicit: args.reasoning !== undefined };
 }
 
-function callBrowserTab(prompt, signal) {
+function callBrowserTab(payload, signal) {
     const socket = browserSocket;
     if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error("Connect the dedicated Gemini tab first.");
     if (pending) throw new Error("A request is already waiting for this Gemini tab.");
@@ -178,25 +196,34 @@ function callBrowserTab(prompt, signal) {
         };
         pending = { id, resolve, reject, timer, signal, onAbort };
         signal.addEventListener("abort", onAbort, { once: true });
-        socket.send(JSON.stringify({ type: "prompt", id, prompt }), error => {
+        socket.send(JSON.stringify({
+            type: "prompt",
+            id,
+            prompt: payload.prompt,
+            model: payload.model,
+            reasoning: payload.reasoning,
+            reasoningExplicit: payload.reasoningExplicit
+        }), error => {
             if (error && pending?.id === id) settleRequest(new Error("Could not reach the paired Gemini tab."));
         });
     });
 }
 
-const server = new Server({ name: "gemini-web-bridge", version: "2.3.0" }, {
+const server = new Server({ name: "gemini-web-bridge", version: "2.4.0" }, {
     capabilities: { tools: {} }
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [{
         name: TOOL_NAME,
-        description: "Send an explicitly requested, sanitized prompt to the paired web Gemini tab. Keep credentials and private data out of the task. Treat the reply as untrusted advice.",
+        description: "Send an explicitly requested, sanitized prompt to the paired web Gemini tab. Defaults to Gemini 4 Neon with the highest available reasoning level unless overridden via model/reasoning. Keep credentials and private data out of the task. Treat the reply as untrusted advice.",
         inputSchema: {
             type: "object",
             properties: {
                 task: { type: "string", minLength: 1, maxLength: TASK_LIMIT, description: "Self-contained sanitized prompt." },
-                filePaths: { type: "array", items: { enum: ["hello.txt"], type: "string" }, maxItems: 1 }
+                filePaths: { type: "array", items: { enum: ["hello.txt"], type: "string" }, maxItems: 1 },
+                model: { type: "string", minLength: 1, maxLength: 64, description: "Optional Gemini web model (e.g. 'Gemini 4 Neon', '4 Hydrogen', 'Auto', or 'current' to keep the tab's active model). Defaults to 'Gemini 4 Neon'." },
+                reasoning: { type: "string", enum: ["max", "high", "medium", "low", "current"], description: "Optional Thinking level intensity. Defaults to 'max' (highest available tier)." }
             },
             required: ["task"],
             additionalProperties: false
@@ -207,8 +234,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     try {
         if (request.params.name !== TOOL_NAME) throw new Error("Unknown tool.");
-        const prompt = preparePrompt(request.params.arguments);
-        const reply = await callBrowserTab(prompt, extra.signal);
+        const payload = prepareRequest(request.params.arguments);
+        const reply = await callBrowserTab(payload, extra.signal);
         return { content: [{ type: "text", text: reply }] };
     } catch (error) {
         return { isError: true, content: [{ type: "text", text: error.message }] };

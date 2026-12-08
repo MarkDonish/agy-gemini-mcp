@@ -43,6 +43,8 @@ HMAC 配对用于验证本机连接双方的身份。网页版 Gemini 接收已�
 
 5. 在 Antigravity 中输入 `/gemini 用一句话解释二分查找`。看到 Chrome 上的 **审阅待发送内容 · Antigravity** 后，点击它，查看完整任务文本并确认发送。插件同时提供 `/gemini-web-bridge:gemini`。
 
+> **默认模型与推理强度提醒**：不指定模型或推理强度时，扩展在发送前会自动将网页版 Gemini 切换到 **Gemini 4 Neon（4 Neon / Deeper analysis）** 并将 **Thinking level** 调到账号可用的**最高档**（如 `High`）。你也可以在 `/gemini` 指令中显式指定其他模型或推理强度（例如 `/gemini 用 4 Hydrogen 低推理强度快速回答…` 或指定 `Auto`），如果当前账号未订阅 `4 Neon` 或希望保持网页当前已选模型，可要求使用 `model="current"` / `reasoning="current"`。
+
 点击 Gemini 页顶部的 **审阅模式** 可切换到 **自动发送：开**。开启后，任务直接发往已配对标签页当前打开的对话。再次点击即可回到逐次审阅。扩展会检查当前对话、账号信息和输入框状态，遇到已有草稿、附件、正在生成或配对中断时会中止对应操作。
 
 ## 常见问题
@@ -90,6 +92,8 @@ node tests/smoke.cjs --docker-image sha256:…
 ## English summary
 
 Gemini Web Bridge sends explicit `/gemini` requests from Antigravity App or compatible Prism builds to web Gemini in a dedicated Chrome window. It uses a read-only, network-isolated MCP container, a loopback relay, and mutual HMAC pairing. Review is the default. Auto-send is an opt-in preference saved in the extension.
+
+**Model & reasoning defaults:** When not specified in `/gemini`, the bridge automatically switches web Gemini to **Gemini 4 Neon** and sets **Thinking level** to the **highest available tier** (`max`, e.g. `High`). Users can explicitly request another model or reasoning intensity in `/gemini` (such as `4 Hydrogen`, `Auto`, or `low`/`medium`/`high`), or pass `model: "current"` / `reasoning: "current"` to keep whatever is already selected in their Gemini tab (useful if your account does not include `4 Neon`).
 
 On macOS, start Docker Desktop and run `./scripts/install.sh --dry-run` followed by `./scripts/install.sh`. Open **Open Gemini Web Bridge.command** from the installed folder above, load its `extension` folder as an unpacked Chrome extension, enable the Antigravity plugin, and click **连接到 Antigravity** in the Gemini tab. Invoke `/gemini <task>` in Antigravity. Use `./scripts/uninstall.sh` to remove the managed installation.
 
