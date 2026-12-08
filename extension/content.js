@@ -281,13 +281,13 @@
         if (/\bultra\b/.test(t)) return 6;
         if (/\bmax\b|\bhighest\b|最高/.test(t)) return 5;
         if (/\bxhigh\b|extra\s*high|极高/.test(t)) return 4;
-        if (/\bhigh\b|extra\s*thorough|\b高\b/.test(t)) return 3;
-        if (/\bmedium\b|\bbalanced\b|\b中\b/.test(t)) return 2;
-        if (/\blow\b|\bfast\b|\bminimal\b|\b低\b/.test(t)) return 1;
+        if (/\bhigh\b|extra\s*thorough|极度深入|(?:^|[\s·(（])高(?:[\s·)）]|$)/.test(t)) return 3;
+        if (/\bmedium\b|\bbalanced\b|均衡|(?:^|[\s·(（])中(?:[\s·)）]|$)/.test(t)) return 2;
+        if (/\blow\b|\bfast\b|\bminimal\b|快速|(?:^|[\s·(（])低(?:[\s·)）]|$)/.test(t)) return 1;
         return 0;
     }
 
-    const isThinkingLabel = text => /^(?:low|medium|high|xhigh|max|ultra|minimal|fast|balanced|extra\s*thorough|低|中|高|最高)\b/i.test(normalize(text));
+    const isThinkingLabel = text => /^(?:(?:low|medium|high|xhigh|max|ultra|minimal|fast|balanced|extra\s*thorough)\b|低|中|高|最高|快速|均衡|深度|极高)/i.test(normalize(text));
 
     async function openModeMenu(req, editor = null) {
         assertContext(req);
@@ -408,20 +408,24 @@
                     throw new Error('未找到「Thinking level」推理强度菜单，无法设置推理强度。');
                 }
                 const getLevelItems = () => {
-                    const inline = [...thinkingItem.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]')];
-                    if (inline.some(visible)) return inline.filter(visible);
-                    return [...document.querySelectorAll('gem-menu[role="menu"] gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"]')]
-                        .filter(el => visible(el) && !el.closest('[data-test-id="gem-mode-menu"]') &&
+                    const inline = [...thinkingItem.querySelectorAll('gem-menu-item[role="menuitemradio"], [role="menuitemradio"]')].filter(visible);
+                    if (inline.length) return inline;
+                    return [...document.querySelectorAll('gem-menu[role="menu"] gem-menu-item[role="menuitemradio"], [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="menuitemradio"]')]
+                        .filter(el => visible(el) &&
                             !(el.getAttribute('data-test-id') || '').startsWith('bard-mode-option-') &&
                             isThinkingLabel(el.innerText || el.textContent || ''));
                 };
                 let levels = getLevelItems();
                 if (!levels.length) {
+                    const dispatchHover = target => {
+                        for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
+                            const Ctor = type.startsWith('pointer') && typeof PointerEvent === 'function' ? PointerEvent : MouseEvent;
+                            target.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true }));
+                        }
+                    };
                     const clickTarget = thinkingItem.querySelector('gem-menu-item-content, .label-container, .label') || thinkingItem;
-                    for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
-                        thinkingItem.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
-                        clickTarget.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
-                    }
+                    dispatchHover(thinkingItem);
+                    dispatchHover(clickTarget);
                     clickTarget.click();
                     for (let i = 0; i < 20; i++) {
                         await sleep(100);
@@ -430,9 +434,9 @@
                         if (levels.length) break;
                         if (i === 5) thinkingItem.click();
                         if (i === 10) {
-                            for (const type of ['pointerover', 'pointerenter', 'mouseover', 'mouseenter']) {
-                                thinkingItem.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
-                            }
+                            dispatchHover(thinkingItem);
+                            thinkingItem.focus?.();
+                            thinkingItem.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', code: 'ArrowRight', bubbles: true, cancelable: true }));
                         }
                     }
                 }
