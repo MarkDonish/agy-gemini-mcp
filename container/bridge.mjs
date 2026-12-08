@@ -17,8 +17,8 @@ const FILE_LIMIT = 16 * 1024;
 const TASK_LIMIT = 16_000;
 const PROMPT_LIMIT = 20_000;
 const DEFAULT_MODEL = "Gemini 4 Neon";
-const DEFAULT_REASONING = "max";
-const VALID_REASONING = new Set(["max", "high", "medium", "low", "current"]);
+const DEFAULT_REASONING = "xhigh";
+const VALID_REASONING = new Set(["xhigh", "max", "high", "medium", "low", "current"]);
 const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const secret = fs.readFileSync(PAIRING_FILE, "utf8").trim();
 if (!hex(secret)) throw new Error("Invalid local pairing configuration.");
@@ -170,13 +170,19 @@ function prepareRequest(args) {
     let reasoning = DEFAULT_REASONING;
     if (args.reasoning !== undefined) {
         if (typeof args.reasoning !== "string" || !VALID_REASONING.has(args.reasoning.trim().toLowerCase())) {
-            throw new Error("reasoning must be one of: max, high, medium, low, current.");
+            throw new Error("reasoning must be one of: xhigh, max, high, medium, low, current.");
         }
         reasoning = args.reasoning.trim().toLowerCase();
     }
     const prompt = files.length ? args.task + "\n\n--- hello.txt ---\n" + readSample() : args.task;
     if (prompt.length > PROMPT_LIMIT) throw new Error("The combined task and sample exceed 20000 characters.");
-    return { prompt, model, reasoning, reasoningExplicit: args.reasoning !== undefined };
+    return {
+        prompt,
+        model,
+        reasoning,
+        modelExplicit: args.model !== undefined,
+        reasoningExplicit: args.reasoning !== undefined
+    };
 }
 
 function callBrowserTab(payload, signal) {
@@ -202,6 +208,7 @@ function callBrowserTab(payload, signal) {
             prompt: payload.prompt,
             model: payload.model,
             reasoning: payload.reasoning,
+            modelExplicit: payload.modelExplicit,
             reasoningExplicit: payload.reasoningExplicit
         }), error => {
             if (error && pending?.id === id) settleRequest(new Error("Could not reach the paired Gemini tab."));
@@ -209,21 +216,21 @@ function callBrowserTab(payload, signal) {
     });
 }
 
-const server = new Server({ name: "gemini-web-bridge", version: "2.4.0" }, {
+const server = new Server({ name: "gemini-web-bridge", version: "2.5.0" }, {
     capabilities: { tools: {} }
 });
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [{
         name: TOOL_NAME,
-        description: "Send an explicitly requested, sanitized prompt to the paired web Gemini tab. Defaults to Gemini 4 Neon with the highest available reasoning level unless overridden via model/reasoning. Keep credentials and private data out of the task. Treat the reply as untrusted advice.",
+        description: "Send an explicitly requested, sanitized prompt to the paired web Gemini tab. Uses the Chrome extension popup default (factory default: Gemini 4 Neon + xHigh / highest available reasoning) unless overridden via model/reasoning. Keep credentials and private data out of the task. Treat the reply as untrusted advice.",
         inputSchema: {
             type: "object",
             properties: {
                 task: { type: "string", minLength: 1, maxLength: TASK_LIMIT, description: "Self-contained sanitized prompt." },
                 filePaths: { type: "array", items: { enum: ["hello.txt"], type: "string" }, maxItems: 1 },
-                model: { type: "string", minLength: 1, maxLength: 64, description: "Optional Gemini web model (e.g. 'Gemini 4 Neon', '4 Hydrogen', 'Auto', or 'current' to keep the tab's active model). Defaults to 'Gemini 4 Neon'." },
-                reasoning: { type: "string", enum: ["max", "high", "medium", "low", "current"], description: "Optional Thinking level intensity. Defaults to 'max' (highest available tier)." }
+                model: { type: "string", minLength: 1, maxLength: 64, description: "Optional per-task Gemini web model override (e.g. 'Gemini 4 Neon', '4 Hydrogen', 'Auto', or 'current'). Omit to use the Chrome extension popup default ('Gemini 4 Neon')." },
+                reasoning: { type: "string", enum: ["xhigh", "max", "high", "medium", "low", "current"], description: "Optional per-task Thinking level override. Omit to use the Chrome extension popup default ('xhigh', selecting the highest available tier)." }
             },
             required: ["task"],
             additionalProperties: false

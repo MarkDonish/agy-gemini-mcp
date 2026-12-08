@@ -233,7 +233,8 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         const request = await prompt;
         assert.equal(request.type, "prompt");
         assert.equal(request.model, "Gemini 4 Neon");
-        assert.equal(request.reasoning, "max");
+        assert.equal(request.reasoning, "xhigh");
+        assert.equal(request.modelExplicit, false);
         assert.equal(request.reasoningExplicit, false);
         assert.equal(request.prompt, "Sample question\n\n--- hello.txt ---\n" + fs.readFileSync(SAMPLE, "utf8"));
         toolError(await call({ task: "Concurrent question" }), /already waiting/);
@@ -246,6 +247,7 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         const customRequest = await customPrompt;
         assert.equal(customRequest.model, "4 Hydrogen");
         assert.equal(customRequest.reasoning, "low");
+        assert.equal(customRequest.modelExplicit, true);
         assert.equal(customRequest.reasoningExplicit, true);
         send(browser, { id: customRequest.id, reply: "Custom model response." });
         assert.deepEqual(await customResponse, { content: [{ type: "text", text: "Custom model response." }] });

@@ -1,0 +1,119 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Antigravity · Gemini Web Bridge</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="panel">
+    <header class="header">
+      <div class="title-row">
+        <img class="logo" src="icons/icon48.png" width="24" height="24" alt="">
+        <div>
+          <h1 class="title">Gemini Web Bridge</h1>
+          <p class="subtitle">默认调度偏好（/gemini 未指定时生效）</p>
+        </div>
+      </div>
+      <span class="badge" id="activeSummary">Neon · xHigh</span>
+    </header>
+
+    <section class="card">
+      <div class="section-head">
+        <span class="section-title">默认任务模型</span>
+        <span class="section-hint">Model</span>
+      </div>
+      <div class="model-list" id="modelList" role="radiogroup" aria-label="默认任务模型">
+        <label class="option-card">
+          <input type="radio" name="model" value="Gemini 4 Neon">
+          <span class="option-main">
+            <span class="option-name">Gemini 4 Neon <em class="tag">默认</em></span>
+            <span class="option-desc">Deeper analysis · 4 Neon</span>
+          </span>
+        </label>
+        <label class="option-card">
+          <input type="radio" name="model" value="4 Hydrogen">
+          <span class="option-main">
+            <span class="option-name">Gemini 4 Hydrogen</span>
+            <span class="option-desc">Everyday help · 4 Hydrogen</span>
+          </span>
+        </label>
+        <label class="option-card">
+          <input type="radio" name="model" value="Auto">
+          <span class="option-main">
+            <span class="option-name">Auto</span>
+            <span class="option-desc">Adapts to your needs</span>
+          </span>
+        </label>
+        <label class="option-card">
+          <input type="radio" name="model" value="4 Carbon">
+          <span class="option-main">
+            <span class="option-name">Gemini 4 Carbon</span>
+            <span class="option-desc">Code &amp; complex work（需 Ultra 档位）</span>
+          </span>
+        </label>
+        <label class="option-card">
+          <input type="radio" name="model" value="current">
+          <span class="option-main">
+            <span class="option-name">保持网页当前模型</span>
+            <span class="option-desc">current · 不自动切换，直接使用页面当前模型</span>
+          </span>
+        </label>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <span class="section-title">默认推理强度</span>
+        <span class="section-hint">Thinking level</span>
+      </div>
+      <div class="segment" id="reasoningGroup" role="radiogroup" aria-label="默认推理强度">
+        <button type="button" class="seg-btn" data-value="low" role="radio" aria-checked="false">Low</button>
+        <button type="button" class="seg-btn" data-value="medium" role="radio" aria-checked="false">Medium</button>
+        <button type="button" class="seg-btn" data-value="high" role="radio" aria-checked="false">High</button>
+        <button type="button" class="seg-btn" data-value="xhigh" role="radio" aria-checked="false">xHigh</button>
+      </div>
+      <div class="sub-row">
+        <label class="check-row">
+          <input type="checkbox" id="keepCurrentReasoning">
+          <span>保持网页当前推理强度（current）</span>
+        </label>
+      </div>
+      <p class="note" id="reasoningNote">xHigh 自动选择账号 Thinking level 中可用的最高档位（当前为 High · Extra thorough）。</p>
+    </section>
+
+    <section class="card compact">
+      <label class="toggle-row">
+        <span>
+          <span class="section-title">自动发送模式</span>
+          <span class="option-desc">关闭时每次发送前弹出审阅确认；与网页顶部按钮实时同步</span>
+        </span>
+        <input type="checkbox" id="autoSendToggle" class="switch">
+      </label>
+    </section>
+
+    <section class="card compact">
+      <details class="guide-drawer">
+        <summary class="guide-summary">
+          <span class="section-title">快速上手教程</span>
+          <span class="guide-link-hint">展开 3 步说明 ▾</span>
+        </summary>
+        <ol class="guide-steps">
+          <li>打开 <strong>gemini.google.com/app</strong>，点击网页顶部 <strong>「连接到 Antigravity」</strong> 变绿。</li>
+          <li>在 Antigravity 输入 <code>/gemini 你的任务</code>，默认自动按上方所选模型与推理强度（出厂默认 <strong>Neon · xHigh</strong>）调度。</li>
+          <li>可在 <code>/gemini</code> 中随时显式指定其他模型（如 <code>4 Hydrogen</code>、<code>Auto</code> 或 <code>current</code>），单次优先生效。</li>
+        </ol>
+        <a class="guide-full-btn" href="guide.html" target="_blank" rel="noopener">打开完整使用教程页 ↗</a>
+      </details>
+    </section>
+
+    <footer class="footer">
+      <span class="save-state" id="saveState">已读取本机配置</span>
+      <button type="button" class="reset-btn" id="resetBtn">恢复默认 (Neon · xHigh)</button>
+    </footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>

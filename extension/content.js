@@ -14,9 +14,12 @@
     const modeTriggerSelector = 'button[aria-label*="mode picker" i], button[aria-label*="模式选择"], button[aria-label*="模型选择"], button[aria-label*="切换模式"], bard-mode-switcher button';
     const modeMenuSelector = 'gem-menu[data-test-id="gem-mode-menu"], [data-test-id="bard-mode-popover-menu"]';
     const DEFAULT_MODEL = 'Gemini 4 Neon';
-    const DEFAULT_REASONING = 'max';
+    const DEFAULT_REASONING = 'xhigh';
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const STORAGE_KEY = 'agyBridgeAutoSend';
+    const MODEL_STORAGE_KEY = 'agyBridgeDefaultModel';
+    const REASONING_STORAGE_KEY = 'agyBridgeDefaultReasoning';
+    const VALID_REASONING = new Set(['xhigh', 'max', 'high', 'medium', 'low', 'current']);
 
     let socket = null;
     let pending = null;
@@ -49,12 +52,23 @@
         modeBtn.style.borderColor = autoSend ? '#3c8da8' : '#62666d';
     }
 
-    async function storedAutoSend() {
+    async function storedPreferences() {
         try {
-            return (await chrome.storage.local.get(STORAGE_KEY))[STORAGE_KEY] === true;
+            const stored = await chrome.storage.local.get([STORAGE_KEY, MODEL_STORAGE_KEY, REASONING_STORAGE_KEY]);
+            const rawModel = typeof stored[MODEL_STORAGE_KEY] === 'string' ? stored[MODEL_STORAGE_KEY].trim() : '';
+            const rawReasoning = typeof stored[REASONING_STORAGE_KEY] === 'string' ? stored[REASONING_STORAGE_KEY].trim().toLowerCase() : '';
+            return {
+                autoSend: stored[STORAGE_KEY] === true,
+                model: rawModel && rawModel.length <= 64 && !/[\x00-\x1f\x7f]/.test(rawModel) ? rawModel : DEFAULT_MODEL,
+                reasoning: VALID_REASONING.has(rawReasoning) ? rawReasoning : DEFAULT_REASONING
+            };
         } catch {
-            return false;
+            return { autoSend: false, model: DEFAULT_MODEL, reasoning: DEFAULT_REASONING };
         }
+    }
+
+    async function storedAutoSend() {
+        return (await storedPreferences()).autoSend;
     }
 
     function show(label, color = '#202124') {
@@ -330,7 +344,7 @@
                 throw new Error('未能展开「Thinking level」推理强度档位列表。');
             }
             let chosen = null;
-            if (wantReasoning === 'max') {
+            if (wantReasoning === 'xhigh' || wantReasoning === 'max') {
                 chosen = unlocked[unlocked.length - 1];
             } else if (wantReasoning === 'high') {
                 chosen = unlocked.find(el => /\bhigh\b|extra\s*thorough|高/i.test(normalize(el.innerText))) || unlocked[unlocked.length - 1];
@@ -530,22 +544,29 @@
                 client.send(JSON.stringify({id: msg.id, error: '任务无效、超出长度限制，或当前会话正忙。'}));
                 return;
             }
-            const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : DEFAULT_MODEL;
-            const reasoning = typeof msg.reasoning === 'string' && msg.reasoning.trim() ? msg.reasoning.trim().toLowerCase() : DEFAULT_REASONING;
+            const prefs = await storedPreferences();
+            if (socket !== client || client.readyState !== WebSocket.OPEN) return;
+            const modelExplicit = msg.modelExplicit === true;
+            const reasoningExplicit = msg.reasoningExplicit === true;
+            const msgModel = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim() : '';
+            const msgReasoning = typeof msg.reasoning === 'string' && msg.reasoning.trim() ? msg.reasoning.trim().toLowerCase() : '';
+            const model = modelExplicit && msgModel ? msgModel : (prefs.model || msgModel || DEFAULT_MODEL);
+            const reasoning = reasoningExplicit && VALID_REASONING.has(msgReasoning)
+                ? msgReasoning
+                : (prefs.reasoning || (VALID_REASONING.has(msgReasoning) ? msgReasoning : DEFAULT_REASONING));
             const req = {
                 id: msg.id,
                 socket: client,
                 prompt: msg.prompt,
                 model,
                 reasoning,
-                reasoningExplicit: msg.reasoningExplicit === true,
+                reasoningExplicit,
                 url: location.href,
                 account: currentAccount(),
                 expiresAt: Date.now() + 120000,
                 working: false
             };
-            const dispatchAutomatically = await storedAutoSend();
-            if (socket !== client || client.readyState !== WebSocket.OPEN) return;
+            const dispatchAutomatically = prefs.autoSend;
             pending = req;
             if (dispatchAutomatically) {
                 runRequest(req, true);

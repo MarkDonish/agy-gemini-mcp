@@ -1,9 +1,18 @@
 {
   "manifest_version": 3,
   "name": "Antigravity · Gemini Web Bridge",
-  "version": "2.4.0",
-  "description": "连接 Antigravity 与网页版 Gemini，支持逐次审阅和自动发送。 Connect Antigravity to web Gemini.",
+  "version": "2.5.0",
+  "description": "连接 Antigravity 与网页版 Gemini，支持扩展弹窗自选默认模型与推理强度（默认 Neon · xHigh）、快速上手教程及审阅/自动发送切换。",
   "permissions": ["storage"],
+  "action": {
+    "default_title": "Antigravity · Gemini Web Bridge（模型、推理强度与教程）",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["https://gemini.google.com/*"],
