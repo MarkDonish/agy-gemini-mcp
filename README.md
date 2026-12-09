@@ -38,12 +38,31 @@
 * **默认「审阅模式」（更稳妥）**：每次发给 Gemini 前，网页顶部会弹出琥珀色的 **「审阅待发送内容 · Antigravity」** 卡片，让你看一眼要发出去的内容，点确认才会真正发送。
 * **「自动发送：开」（更省事）**：用熟之后，点击 Gemini 网页顶部开关（变成 **「自动发送：开」**）或在 Chrome 扩展弹窗里打开它，以后输入 `/gemini` 就会自动切模型、提交并把答案带回 Antigravity。遇到敏感或跨项目内容时建议保留审阅或先在 Gemini 新建一个对话；扩展也会自动检查当前是否有未发草稿、附件、正在回复或连接断开等情况，防止误发。
 
-### 多个任务同时跑 & 自动连接
+### 多个任务同时跑、单账号并发上限与多账号扩容
 
-* **单账号 3 路防风控锁定 + 多账号自动扩容至 5 路**：打开专用 Chrome 的 Gemini 对话页后，扩展等页面输入框与模型选择器就绪就会**自动连接变绿**（无需逐页手点；可在扩展弹窗关闭「打开页面自动连接」改回手动点击，单页点击「点击断开」仅断开当前页）。为防止单账号触发 Google 频控，容器通过匿名单向哈希（不上传邮箱）**锁定单账号最多 3 路并发**；同一账号多开第 4 页会提示上限并停止重试。需要更高并发或分摊风控压力时，只需在专用 Chrome 右上角添加第二个 Google 账号并打开新窗口，即可自动扩充至最多 **5 路**并行（自动跨账号交替分派 + `1.5–2.1s` 随机错峰，超出自动进入 **20 槽 FIFO 队列**排队）。
-* **多页并发建议 & 防后台节流**：启动器已默认注入 Chromium 防后台节流参数（`--disable-background-timer-throttling` 等）；重度并行时建议为每个并发页打开独立窗口（可同位叠放，重复打开启动器即可），避免同一窗口内后台页暂停 `requestAnimationFrame`；扩展同时内置后台完成态兜底检测与重载扩展后旧页自动退槽保护。
+为降低触发 Google 网页版频控与人机验证的概率，桥接器采用 **「单账号限流锁死 + 同浏览器多账号扩容」** 机制：
+
+| 维度 | 上限与规则 | 说明 |
+| --- | --- | --- |
+| **单个 Google 账号并发上限** | **最多 3 路并行（硬上限）** | 容器通过本地单向匿名哈希区分账号（不上传邮箱）。同一账号开第 4 页会被自动拦截并提示「`单账号已满 3 路防风控上限 · 添加账号可扩容`」，防止单账号并发过高触发风控 |
+| **多账号总并发上限** | **最多 5 路并行** | 添加第二个（或更多）Google 账号后自动解锁至 5 路并行，容器按**跨账号交替轮询**分派任务，既扩充并发又分摊单账号风控压力 |
+| **超出并发自动排队** | **最多 20 槽 FIFO 队列** | 当前已连窗口全忙时自动排队，并发派发带 `1.5–2.1s` 随机错峰，不再直接报错中断 |
+
+#### 如何在同一个专用 Chrome 里登录多个账号扩容（免装多浏览器、免重装扩展）
+
+**同一个专用 Chrome 的不同标签页 / 窗口可以直接登录不同的 Google 账号**，无需再装第二个浏览器或重复加载扩展：
+
+1. 在专用 Chrome 右上角点击 Google 头像 → **「添加其他账号」**，登录第二个 Google 账号（只需登录一次，后续重启会自动记住登录态）。
+2. 在不同的标签页或独立窗口中分别打开不同账号的 Gemini 对话页（Google 多账号 URL 形如 `https://gemini.google.com/u/0/app`、`https://gemini.google.com/u/1/app`）。
+3. 扩展等各页面输入框与模型选择器就绪后会**自动识别所属账号并自动连接变绿**（无需逐页手点；可在扩展弹窗关闭「打开页面自动连接」改回手动点击，单页点「点击断开」仅断开当前页）。
+
+> **多账号混跑提示**：如果两个账号的会员档位不同（例如一个解锁了 `Gemini 4 Neon`，另一个是基础档位），建议点击 Chrome 扩展图标把默认模型设为 **「保持网页当前模型（`current`）」**，或在 `/gemini` 指令中指定双方都可用的模型，避免被分配到未解锁该模型的账号而报错。
+
+#### 并发稳定性与风控保护
+
+* **多页并发建议 & 防后台节流**：启动器已默认注入 Chromium 防后台节流参数（`--disable-background-timer-throttling` 等）；重度并行时建议为每个并发页打开**独立窗口**（可同位叠放，重复打开启动器即可），避免同一窗口内后台标签页暂停 `requestAnimationFrame`；扩展同时内置后台完成态兜底检测与重载扩展后旧页自动退槽保护。
 * **人机验证秒检 & 全池熔断**：若高频调用触发 Google 网页版人机验证（reCAPTCHA / 异常流量校验），扩展会立即中止当前任务并提示你手动通过，容器同步熔断清空剩余排队请求，防止继续派发加重风控（绝不自动绕过验证码）。
-* **冷启动等待 & 断线自动重连**：发起 `/gemini` 时若暂时没有已连标签页，容器会等待最多 **15 秒**接住刚打开或正在重连的页面；遇到休眠、闪断或 MCP 刷新，扩展会以 1–5 秒退避自动重连回绿灯。
+* **冷启动等待 & 断线自动重连**：发起 `/gemini` 时若暂时没有已连页面，容器会等待最多 **15 秒**接住刚打开或正在重连的页面；遇到休眠、闪断或 MCP 刷新，扩展会以 1–5 秒退避自动重连回绿灯。
 
 ## 保姆级配置教程（macOS / Windows 10/11，约 3 分钟）
 
@@ -94,9 +113,9 @@
    3. 建议顺手点地址栏右上角拼图图标，把 **Antigravity · Gemini Web Bridge** 固定到工具栏。
    4. 切回 Gemini 标签页按 `Command + R` 刷新，确认顶部出现 **「连接到 Antigravity」** 按钮。
 
-4. **第 4 步：启用插件并点击连接**
+4. **第 4 步：启用插件并自动连接**
    1. 在 Antigravity 打开 **Customizations → Plugins**，启用 **Web Gemini Bridge**（MCP 面板出现 `gemini-web-bridge_bridge`）。
-   2. 回到专用 Chrome 的 Gemini 页面点击 **「连接到 Antigravity」**，若有本地网络/回环访问弹窗点 **「允许」**。
+   2. 回到专用 Chrome 的 Gemini 页面（扩展默认会自动连接；如有本地网络/回环访问弹窗点 **「允许」**，若关闭了自动连接则手动点 **「连接到 Antigravity」**）。
    3. 按钮变成绿色 **「已连接 Antigravity · 点击断开」** 即打通。
 
 5. **第 5 步：发第一条 `/gemini` 测试验收**
@@ -139,9 +158,9 @@
    3. 建议点地址栏右上角拼图图标，把 **Antigravity · Gemini Web Bridge** 固定到工具栏。
    4. 切回 Gemini 标签页按 `Ctrl + R` 刷新，确认顶部出现 **「连接到 Antigravity」** 按钮。
 
-4. **第 4 步：启用插件并点击连接**
+4. **第 4 步：启用插件并自动连接**
    1. 在 Antigravity 打开 **Customizations → Plugins**，启用 **Web Gemini Bridge**（MCP 面板出现 `gemini-web-bridge_bridge`）。
-   2. 回到专用 Chrome 的 Gemini 页面点击 **「连接到 Antigravity」**，若有本地网络访问询问点 **「允许」**。
+   2. 回到专用 Chrome 的 Gemini 页面（扩展默认会自动连接；如有本地网络访问询问点 **「允许」**，若关闭了自动连接则手动点 **「连接到 Antigravity」**）。
    3. 按钮变成绿色 **「已连接 Antigravity · 点击断开」** 即打通。
 
 5. **第 5 步：发第一条 `/gemini` 测试验收**
@@ -230,9 +249,9 @@ node tests/smoke.cjs --docker-image sha256:…
 **agy-gemini MCP** helps you **save Antigravity and API quota** without letting your paid web Gemini subscription sit idle. Type **`/gemini <task>`** (or **`/gemini-web-bridge:gemini <task>`**) inside Antigravity App or compatible Prism builds to send deep thinking, code reviews, or long-form analysis to your already-signed-in web Gemini tab and bring the answer right back into your workflow.
 
 * **Save quota & zero extra API fees:** Reuse your web Gemini subscription quota directly instead of burning precious Antigravity or paid API quota.
-* **Per-account anti-risk cap (3/account, up to 5 total across accounts) & CAPTCHA circuit-breaker:** Gemini tabs auto-connect once hydrated (toggleable in the popup) using an anonymous HMAC `accountKey` (no email leaves the browser). Each Google account is capped at **3 concurrent tabs** to reduce rate-limit risk; signing into a second Google account in the dedicated Chrome automatically expands concurrency up to **5 total parallel tabs** with cross-account alternation, **1.5–2.1s jittered monotonic stagger**, a **20-slot FIFO queue**, a **15-second cold-start pairing wait window**, Chromium anti-throttling launcher flags, background-tab completion fallbacks, stale-tab disconnect on extension reload, and immediate CAPTCHA detection that pauses queued dispatches for manual verification.
+* **Per-account anti-risk cap (3/account) & same-browser multi-account scaling (up to 5 total):** Gemini tabs auto-connect once hydrated (toggleable in the popup) using an anonymous HMAC `accountKey` (no email leaves the browser). Each Google account is hard-capped at **3 concurrent tabs** to reduce rate-limit and CAPTCHA risk. Different tabs/windows in the **same dedicated Chrome** can sign into different Google accounts (via Chrome's Google account switcher, e.g. `/u/0/app` and `/u/1/app`) to automatically expand concurrency up to **5 parallel tabs** with cross-account alternation, **1.5–2.1s jittered monotonic stagger**, a **20-slot FIFO queue**, a **15-second cold-start pairing wait window**, Chromium anti-throttling launcher flags, background-tab completion fallbacks, stale-tab disconnect on extension reload, and immediate CAPTCHA detection that pauses queued dispatches for manual verification.
 * **Explicit `/gemini` trigger only:** Built with `disable-model-invocation: true`, so normal chats are never redirected or leaked automatically.
 * **Best model by default, easy to override:** Automatically selects **Gemini 4 Neon · xHigh** (the highest available Thinking level) out of the box, or click the Chrome toolbar extension icon to change defaults, toggle **Review / Auto-send**, or read the built-in offline Quick Start guide.
-* **Quick setup (macOS & Windows 10/11):** Start Docker Desktop (with Node.js 22+ ready), run `./scripts/install.sh --dry-run` & `./scripts/install.sh` on macOS — or `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -DryRun` & `.\scripts\install.ps1` from a regular (non-admin) PowerShell window on Windows — open **Open Gemini Web Bridge.command** / **Open Gemini Web Bridge.cmd**, load its `extension` folder in the dedicated Chrome window, enable **Web Gemini Bridge** in Antigravity Plugins, click **连接到 Antigravity** on Gemini, and run `/gemini <task>`. End-to-end live testing was performed on macOS; Windows support shares the same architecture and is covered by cross-platform unit and PowerShell static tests. Use `./scripts/uninstall.sh` (macOS) or `.\scripts\uninstall.ps1` (Windows) to remove the managed installation.
+* **Quick setup (macOS & Windows 10/11):** Start Docker Desktop (with Node.js 22+ ready), run `./scripts/install.sh --dry-run` & `./scripts/install.sh` on macOS — or `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -DryRun` & `.\scripts\install.ps1` from a regular (non-admin) PowerShell window on Windows — open **Open Gemini Web Bridge.command** / **Open Gemini Web Bridge.cmd**, load its `extension` folder in the dedicated Chrome window, enable **Web Gemini Bridge** in Antigravity Plugins (tabs auto-connect once ready), and run `/gemini <task>`. End-to-end live testing was performed on macOS; Windows support shares the same architecture and is covered by cross-platform unit and PowerShell static tests. Use `./scripts/uninstall.sh` (macOS) or `.\scripts\uninstall.ps1` (Windows) to remove the managed installation.
 
 Runs inside an isolated, read-only, `--network none` Docker container with mutual-HMAC pairing and per-frame signatures. Licensed under GPL-3.0-or-later, derived from Eyad-Eladawy/antigravity-universal-ai-bridge v2.2.1 ([LICENSE](LICENSE) · [Attribution](NOTICE)).
