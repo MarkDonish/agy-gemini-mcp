@@ -737,13 +737,13 @@ function startBridge(docker, port, image) {
         const name = "gemini-web-bridge-" + port + "-" + randomUUID();
         const dockerArgs = ["--context", CONTEXT, "run", "--rm", "-i", "--init", "--pull=never",
             "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--pids-limit", "64", "--memory", "256m",
+            "--security-opt", "no-new-privileges", "--pids-limit", "128", "--memory", "256m",
             "--cpus", "1", "--log-driver", "none", "--user", containerUserArg(),
             "--mount", pairing, "--mount", sample, image];
 
         const server = net.createServer(socket => {
             socket.on("error", () => socket.destroy());
-            if (stopping || !main || wsSockets.size >= 8 || unauthWsCount >= 4) {
+            if (stopping || !main || wsSockets.size >= 12 || unauthWsCount >= 6) {
                 socket.destroy();
                 return;
             }

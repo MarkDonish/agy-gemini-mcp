@@ -3,6 +3,7 @@
     'use strict';
 
     const AUTO_SEND_KEY = 'agyBridgeAutoSend';
+    const AUTO_CONNECT_KEY = 'agyBridgeAutoConnect';
     const MODEL_KEY = 'agyBridgeDefaultModel';
     const REASONING_KEY = 'agyBridgeDefaultReasoning';
 
@@ -14,6 +15,7 @@
     const modelRadios = [...document.querySelectorAll('input[name="model"]')];
     const reasoningRadios = [...document.querySelectorAll('input[name="reasoning"]')];
     const keepCurrentReasoning = document.getElementById('keepCurrentReasoning');
+    const autoConnectToggle = document.getElementById('autoConnectToggle');
     const autoSendToggle = document.getElementById('autoSendToggle');
     const activeSummary = document.getElementById('activeSummary');
     const reasoningNote = document.getElementById('reasoningNote');
@@ -25,6 +27,7 @@
         model: DEFAULT_MODEL,
         reasoning: DEFAULT_REASONING,
         lastActiveReasoning: DEFAULT_REASONING,
+        autoConnect: true,
         autoSend: false
     };
 
@@ -72,6 +75,8 @@
             radio.disabled = busy || isCurrentReasoning || isAutoModel;
         }
 
+        autoConnectToggle.checked = state.autoConnect;
+        autoConnectToggle.disabled = busy;
         autoSendToggle.checked = state.autoSend;
         autoSendToggle.disabled = busy;
         resetBtn.disabled = busy;
@@ -92,10 +97,11 @@
     }
 
     async function readDurableState() {
-        const stored = await chrome.storage.local.get([AUTO_SEND_KEY, MODEL_KEY, REASONING_KEY]);
+        const stored = await chrome.storage.local.get([AUTO_SEND_KEY, AUTO_CONNECT_KEY, MODEL_KEY, REASONING_KEY]);
         state.model = normalizeModel(stored[MODEL_KEY]);
         state.reasoning = normalizeReasoning(stored[REASONING_KEY]);
         if (state.reasoning !== 'current') state.lastActiveReasoning = state.reasoning;
+        state.autoConnect = stored[AUTO_CONNECT_KEY] !== false;
         state.autoSend = stored[AUTO_SEND_KEY] === true;
     }
 
@@ -149,6 +155,11 @@
         persist({ [REASONING_KEY]: reasoning }, { reasoning }, '已更新推理强度');
     });
 
+    autoConnectToggle.addEventListener('change', () => {
+        const autoConnect = autoConnectToggle.checked;
+        persist({ [AUTO_CONNECT_KEY]: autoConnect }, { autoConnect }, autoConnect ? '已开启自动连接' : '已关闭自动连接');
+    });
+
     autoSendToggle.addEventListener('change', () => {
         const autoSend = autoSendToggle.checked;
         persist({ [AUTO_SEND_KEY]: autoSend }, { autoSend }, autoSend ? '已开启自动发送' : '已切回审阅模式');
@@ -165,6 +176,10 @@
     chrome.storage.onChanged.addListener((changes, area) => {
         if (area !== 'local' || busy) return;
         let touched = false;
+        if (AUTO_CONNECT_KEY in changes) {
+            state.autoConnect = changes[AUTO_CONNECT_KEY].newValue !== false;
+            touched = true;
+        }
         if (AUTO_SEND_KEY in changes) {
             state.autoSend = changes[AUTO_SEND_KEY].newValue === true;
             touched = true;

@@ -9,7 +9,11 @@
     const stopSelector = 'button.stop-button, button[aria-label*="Stop" i], button[aria-label*="停止"]';
     const accountSelector = '[aria-label*="Google Account" i], [aria-label*="Google 帐号"], [aria-label*="Google 账号"], [aria-label*="Google 帳戶"], a[aria-label*="@"], button[aria-label*="@"], a[href*="accounts.google.com/SignOutOptions"], [data-test-id*="account-button"]';
     const attachmentSelector = 'file-preview, uploader-file-preview, attachment-preview, .attachment-chip, .file-preview, .upload-preview, [data-test-id*="file-preview"], [aria-label*="Remove file" i], [aria-label*="Remove attachment" i], [aria-label*="移除文件"], [aria-label*="移除附件"]';
-    const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label="Copy" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label="复制"], button[aria-label*="複製回覆"], button[aria-label="複製"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"]';
+    const completedSelector = 'button[aria-label*="Copy response" i], button[aria-label="Copy" i], button[aria-label*="Copy" i][data-test-id*="copy" i], button[aria-label*="复制回答"], button[aria-label*="复制回复"], button[aria-label="复制"], button[aria-label*="複製回覆"], button[aria-label="複製"], copy-response-button, message-actions [data-test-id="copy-button"], .response-container-footer [data-test-id="copy-button"], message-actions button[aria-label*="Good response" i], message-actions button[aria-label*="Bad response" i], message-actions thumb-up-button, message-actions thumb-down-button, .response-container-footer message-actions button';
+    const busyIndicatorSelector = 'mat-progress-spinner, [role="progressbar"], .loading-indicator, .response-loading, [data-test-id*="loading"], [aria-busy="true"]';
+    const captchaFrameSelector = 'iframe[src*="recaptcha" i], iframe[src*="google.com/sorry" i], iframe[src*="hcaptcha" i], iframe[src*="challenges.cloudflare.com" i], iframe[title*="reCAPTCHA" i], iframe[title*="人机"], iframe[title*="人機"]';
+    const captchaWidgetSelector = '.g-recaptcha, [data-sitekey], [id*="recaptcha" i], [class*="recaptcha" i]';
+    const captchaTextRe = /(?:verify\s+you(?:'|’)?re\s+(?:human|not\s+a\s+robot)|unusual\s+traffic\s+from\s+your\s+computer|i(?:'|’)?m\s+not\s+a\s+robot|请确认您不是机器人|人机身份验证|人機驗證|检测到异常流量|異常流量|请完成人机验证|进行人机验证)/i;
     const errorSelector = '[role="alert"], .generation-error, .response-error, [data-test-id="response-error"], [data-test-id="generation-stopped"]';
     const modeTriggerSelector = 'button[aria-label*="mode picker" i], button[aria-label*="模式选择"], button[aria-label*="模型选择"], button[aria-label*="切换模式"], bard-mode-switcher button';
     const modeMenuSelector = 'gem-menu[data-test-id="gem-mode-menu"], [data-test-id="bard-mode-popover-menu"]';
@@ -22,19 +26,53 @@
     const DEFAULT_REASONING = 'xhigh';
     const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
     const STORAGE_KEY = 'agyBridgeAutoSend';
+    const AUTO_CONNECT_KEY = 'agyBridgeAutoConnect';
     const MODEL_STORAGE_KEY = 'agyBridgeDefaultModel';
     const REASONING_STORAGE_KEY = 'agyBridgeDefaultReasoning';
     const VALID_REASONING = new Set(['xhigh', 'max', 'high', 'medium', 'low', 'current']);
     const HARD_DEADLINE_MS = 540_000;
-    const RECONNECT_DELAYS_MS = [1500, 3000, 6000, 12000, 20000];
+    const RECONNECT_DELAYS_MS = [1000, 2000, 3000, 5000];
 
     let socket = null;
     let pending = null;
     let autoSend = false;
+    let autoConnect = false;
     let wantConnected = false;
+    let manualDisconnected = false;
+    let capacityBlocked = false;
     let reconnectTimer = null;
     let reconnectAttempt = 0;
     let pageUnloading = false;
+    let contextInvalidated = false;
+
+    function isExtensionContextAlive() {
+        if (contextInvalidated) return false;
+        try {
+            return Boolean(chrome?.runtime?.id);
+        } catch {
+            return false;
+        }
+    }
+
+    function handleInvalidatedContext() {
+        if (contextInvalidated) return;
+        contextInvalidated = true;
+        wantConnected = false;
+        capacityBlocked = true;
+        cancelReconnect();
+        if (pending) {
+            clearTimeout(pending.timer);
+            if (!pending.submitted) clearUnchangedDraft(pending);
+            pending = null;
+        }
+        if (socket) {
+            const stale = socket;
+            socket = null;
+            try { stale.close(1000, 'Extension context invalidated'); } catch {}
+        }
+        show('扩展已更新 · 点击刷新此页', '#695100');
+        status.title = '扩展刚已更新，旧标签页脚本已自动退槽；点击即可刷新本页并重新自动连接';
+    }
 
     // Isolate the extension controls from page styles.
     const host = document.createElement('div');
@@ -64,17 +102,26 @@
     }
 
     async function storedPreferences() {
+        if (!isExtensionContextAlive()) {
+            handleInvalidatedContext();
+            throw new Error('扩展上下文已失效，请刷新当前标签页。');
+        }
         try {
-            const stored = await chrome.storage.local.get([STORAGE_KEY, MODEL_STORAGE_KEY, REASONING_STORAGE_KEY]);
+            const stored = await chrome.storage.local.get([STORAGE_KEY, AUTO_CONNECT_KEY, MODEL_STORAGE_KEY, REASONING_STORAGE_KEY]);
             const rawModel = typeof stored[MODEL_STORAGE_KEY] === 'string' ? stored[MODEL_STORAGE_KEY].trim() : '';
             const rawReasoning = typeof stored[REASONING_STORAGE_KEY] === 'string' ? stored[REASONING_STORAGE_KEY].trim().toLowerCase() : '';
             return {
                 autoSend: stored[STORAGE_KEY] === true,
+                autoConnect: stored[AUTO_CONNECT_KEY] !== false,
                 model: rawModel && rawModel.length <= 64 && !/[\x00-\x1f\x7f]/.test(rawModel) ? rawModel : DEFAULT_MODEL,
                 reasoning: VALID_REASONING.has(rawReasoning) ? rawReasoning : DEFAULT_REASONING
             };
-        } catch {
-            return { autoSend: false, model: DEFAULT_MODEL, reasoning: DEFAULT_REASONING };
+        } catch (err) {
+            if (!isExtensionContextAlive() || /invalidated/i.test(String(err?.message || err))) {
+                handleInvalidatedContext();
+                throw new Error('扩展上下文已失效，请刷新当前标签页。');
+            }
+            return { autoSend: false, autoConnect: false, model: DEFAULT_MODEL, reasoning: DEFAULT_REASONING };
         }
     }
 
@@ -94,19 +141,91 @@
 
     function connected() {
         show('已连接 Antigravity · 点击断开', '#285634');
-        status.title = '支持最多 4 个 Gemini 标签页并行处理多个任务，断线后自动重连';
+        status.title = '单账号最多并行 3 页防风控，添加其他账号可扩充至最多 5 页，断线后自动重连';
     }
 
     const visible = el => !!el && el.getClientRects().length > 0;
+    const isRenderedNode = el => {
+        if (!el || !el.isConnected) return false;
+        if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+        if (visible(el)) return true;
+        // Fallback for background/occluded tabs where layout rects may be deferred.
+        try {
+            const style = getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden';
+        } catch {
+            return false;
+        }
+    };
+    const isActionReady = turn => [...turn.querySelectorAll(completedSelector)].some(el =>
+        !el.closest('pre, code, code-block, .code-block, .code-block-decoration, [class*="code-block"], [class*="code-container"]') &&
+        (visible(el) || (document.hidden && isRenderedNode(el))));
+    const isBusyGenerating = turn => {
+        if (turn?.getAttribute?.('aria-busy') === 'true') return true;
+        const nodes = turn ? [...turn.querySelectorAll(busyIndicatorSelector)] : [];
+        return nodes.some(el => !el.closest('model-thoughts, .thoughts-container') && visible(el));
+    };
     const visibleElement = (selector, root = document) => [...root.querySelectorAll(selector)].find(visible);
     const currentAccount = () => visibleElement(accountSelector)?.getAttribute('aria-label') || '';
     const isChat = () => /^\/(?:u\/\d+\/)?app(?:\/[^/]+)?\/?$/.test(location.pathname);
+    const PAGE_BOOT_AT = Date.now();
+    const isAutoConnectPageReady = () => {
+        if (!isChat()) return false;
+        if (!visibleElement(editorSelector)) return false;
+        if (getModeTriggers().length > 0) return true;
+        return Date.now() - PAGE_BOOT_AT >= 12000;
+    };
     const accountSlot = url => (new URL(url).pathname.match(/^\/u\/(\d+)\//) || [])[1] || '';
     const isNewChatUrl = url => /^\/(?:u\/\d+\/)?app\/?$/.test(new URL(url).pathname);
+
+    function detectVerificationChallenge() {
+        if (/^\/sorry(?:\/|$)/i.test(location.pathname) || /\/sorry\/index/i.test(location.href)) {
+            return '检测到 Google 人机验证页（/sorry 风控），已暂停自动派发。请切到专用 Chrome 手动完成验证后再继续。';
+        }
+        const frame = [...document.querySelectorAll(captchaFrameSelector)].find(el => {
+            if (!visible(el)) return false;
+            if (el.closest('.grecaptcha-badge, model-response, message-content, user-query')) return false;
+            const rect = el.getBoundingClientRect?.();
+            if (rect && rect.width > 0 && rect.height > 0 && rect.width < 90 && rect.height < 90) return false;
+            const src = (el.getAttribute('src') || '').toLowerCase();
+            const title = (el.getAttribute('title') || '').toLowerCase();
+            if (src.includes('recaptcha') && (src.includes('size=invisible') || title.includes('badge'))) return false;
+            return true;
+        });
+        if (frame) {
+            return '检测到 Google 人机验证（reCAPTCHA），已暂停自动派发。请切到专用 Chrome 手动完成验证后再继续。';
+        }
+        const widget = [...document.querySelectorAll(captchaWidgetSelector)].find(el => {
+            if (!visible(el)) return false;
+            if (el.closest('model-response, message-content, user-query, .grecaptcha-badge')) return false;
+            if (el.classList?.contains('grecaptcha-badge')) return false;
+            return true;
+        });
+        if (widget) {
+            return '检测到 Google 人机验证控件，已暂停自动派发。请切到专用 Chrome 手动完成验证后再继续。';
+        }
+        const dialogs = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .cdk-overlay-pane, [role="alert"]')].filter(el =>
+            visible(el) && !el.closest('model-response, message-content, user-query'));
+        for (const dlg of dialogs) {
+            const txt = normalize(dlg.innerText || dlg.textContent || '');
+            if (txt && captchaTextRe.test(txt)) {
+                return '检测到 Google 人机验证或异常流量风控提示，已暂停自动派发。请切到专用 Chrome 手动完成验证后再继续。';
+            }
+        }
+        return '';
+    }
+
+    function createCaptchaError(message) {
+        const err = new Error(message);
+        err.captcha = true;
+        return err;
+    }
 
     function assertContext(req, exactURL = true) {
         if (req.cancelled) throw new Error('Antigravity 已取消此次任务。');
         if (req.autoSendRevoked) throw new Error('自动发送已关闭，已中止未发送任务。');
+        const challengeMsg = detectVerificationChallenge();
+        if (challengeMsg) throw createCaptchaError(challengeMsg);
         if (pending !== req || socket !== req.socket || socket.readyState !== WebSocket.OPEN ||
             !isChat() || currentAccount() !== req.account || accountSlot(location.href) !== req.accountSlot ||
             (exactURL && location.href !== req.url)) {
@@ -509,7 +628,7 @@
         if (menu) return { menu, trigger: getModeTriggers(editor)[0] || null };
 
         if (!getModeTriggers(editor).some(isEnabledTrigger)) {
-            await pollUntil(req, () => !!findModeMenu() || getModeTriggers(editor).some(isEnabledTrigger), 2000, 150);
+            await pollUntil(req, () => !!findModeMenu() || getModeTriggers(editor).some(isEnabledTrigger), 6000, 150);
         }
         menu = findModeMenu();
         if (menu) return { menu, trigger: getModeTriggers(editor)[0] || null };
@@ -779,7 +898,7 @@
         const sendDeadline = Date.now() + 5000;
         let firstSendCheck = true;
         while (firstSendCheck || Date.now() < sendDeadline) {
-            await sleep(firstSendCheck ? 60 : 150);
+            await sleep(firstSendCheck ? (250 + Math.floor(Math.random() * 250)) : 180);
             firstSendCheck = false;
             if (currentComposer(req) !== editor || normalizeDraft(draft(editor)) !== expectedDraft) {
                 throw new Error('输入框内容与待发送正文不符，请手动检查草稿。');
@@ -807,6 +926,11 @@
         let stable = 0;
         let finished = false;
         let finishedSince = 0;
+        let quietStable = 0;
+        let quietSince = 0;
+        let hiddenStuckStable = 0;
+        let hiddenStuckSince = 0;
+        let lastDiag = { streaming: false, hasAction: false, isBusy: false, textLen: 0, matched: false, queries: 0, responses: 0 };
         while (Date.now() < deadline) {
             await sleep(finished ? 350 : 600);
             assertContext(req, false);
@@ -848,12 +972,22 @@
                 finished = false;
                 stable = 0;
                 finishedSince = 0;
-                if (Date.now() >= startDeadline) throw new Error('未能确认当前请求对应的 Gemini 新回复。');
+                quietStable = 0;
+                quietSince = 0;
+                hiddenStuckStable = 0;
+                hiddenStuckSince = 0;
+                lastDiag = { streaming, hasAction: false, isBusy: false, textLen: 0, matched, queries: userTurns.length, responses: turns.length };
+                if (Date.now() >= startDeadline) {
+                    throw new Error('未能确认当前请求对应的 Gemini 新回复（hidden=' + (document.hidden ? 1 : 0) +
+                        ', matched=' + (matched ? 1 : 0) + ', q=' + userTurns.length + ', r=' + turns.length + '）。');
+                }
                 continue;
             }
             const text = cleanResponse(turn);
-            finished = !streaming && [...turn.querySelectorAll(completedSelector)].some(el =>
-                visible(el) && !el.closest('pre, code, code-block, .code-block, .code-block-decoration, [class*="code-block"], [class*="code-container"]'));
+            const hasAction = isActionReady(turn);
+            const isBusy = isBusyGenerating(turn);
+            lastDiag = { streaming, hasAction, isBusy, textLen: text.length, matched, queries: userTurns.length, responses: turns.length };
+            finished = !streaming && hasAction;
             if (finished && text && text === lastText) {
                 if (!finishedSince) finishedSince = Date.now();
                 if (++stable >= 2 && (Date.now() - finishedSince >= 1100)) return text;
@@ -861,9 +995,28 @@
                 stable = 0;
                 finishedSince = 0;
             }
+            // Quiet-stability fallback for background/occluded tabs where Angular rAF may defer clearing aria-busy or mounting footer actions after streaming stops.
+            if (!streaming && (document.hidden || !isBusy) && text && text === lastText) {
+                if (!quietSince) quietSince = Date.now();
+                const quietTargetMs = document.hidden ? 5000 : 4500;
+                if (++quietStable >= 6 && (Date.now() - quietSince >= quietTargetMs)) return text;
+            } else {
+                quietStable = 0;
+                quietSince = 0;
+            }
+            // Rescue fallback if a hidden same-window tab freezes stop-button teardown in paused rAF after full answer text is already static.
+            if (document.hidden && streaming && text && text === lastText) {
+                if (!hiddenStuckSince) hiddenStuckSince = Date.now();
+                if (++hiddenStuckStable >= 24 && (Date.now() - hiddenStuckSince >= 20000)) return text;
+            } else {
+                hiddenStuckStable = 0;
+                hiddenStuckSince = 0;
+            }
             lastText = text;
         }
-        throw new Error('Gemini 回复超时，无法确认完整答复。');
+        throw new Error('Gemini 回复超时，无法确认完整答复（hidden=' + (document.hidden ? 1 : 0) +
+            ', streaming=' + (lastDiag.streaming ? 1 : 0) + ', action=' + (lastDiag.hasAction ? 1 : 0) +
+            ', busy=' + (lastDiag.isBusy ? 1 : 0) + ', len=' + lastDiag.textLen + '）。');
     }
 
     function sendSigned(targetSocket, payloadObj) {
@@ -920,7 +1073,12 @@
                 return;
             }
             sendSigned(req.socket, { id: req.id, ...payload });
-            connected();
+            if (payload.captcha) {
+                show('触发人机验证 · 请手动通过', '#8c2d19');
+                status.title = '检测到 Google 人机验证，请手动完成验证后再发起任务';
+            } else {
+                connected();
+            }
         }
     }
 
@@ -932,7 +1090,7 @@
         show(skipReview ? '自动处理 Gemini 任务中' : '正在处理 Gemini 任务', '#2b426c');
         execute(req, skipReview).then(
             reply => finish(req, {reply}),
-            err => finish(req, {error: err.message || '网页任务失败。'})
+            err => finish(req, {error: err.message || '网页任务失败。', ...(err?.captcha ? {captcha: true} : {})})
         );
     }
 
@@ -943,8 +1101,13 @@
         }
     }
 
+    function shouldAutoConnect() {
+        return !contextInvalidated && autoConnect && !manualDisconnected && !capacityBlocked;
+    }
+
     function scheduleReconnect(immediate = false) {
-        if (pageUnloading || !wantConnected || socket || !isChat()) return;
+        if (pageUnloading || (!wantConnected && !shouldAutoConnect()) || socket || !isChat()) return;
+        if (!wantConnected && !isAutoConnectPageReady()) return;
         if (reconnectTimer) {
             if (!immediate) return;
             clearTimeout(reconnectTimer);
@@ -956,7 +1119,7 @@
         if (!immediate) reconnectAttempt++;
         reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
-            if (!pageUnloading && wantConnected && !socket && isChat()) connect();
+            if (!pageUnloading && (wantConnected || (shouldAutoConnect() && isAutoConnectPageReady())) && !socket && isChat()) connect();
         }, delay);
     }
 
@@ -970,12 +1133,15 @@
         }
         if (typeof AGY_BRIDGE_PAIRING !== 'string' || !/^[0-9a-f]{64}$/.test(AGY_BRIDGE_PAIRING)) {
             wantConnected = false;
+            capacityBlocked = true;
             show('缺少配对设置，请加载安装脚本生成的扩展');
             return;
         }
         if (userInitiated) {
             wantConnected = true;
             reconnectAttempt = 0;
+        } else if (shouldAutoConnect()) {
+            wantConnected = true;
         }
         const client = new WebSocket('ws://127.0.0.1:24651/bridge', 'agy.v1');
         socket = client;
@@ -1010,9 +1176,18 @@
                 return;
             }
             if (event?.code === 1008) {
+                capacityBlocked = true;
                 wantConnected = false;
                 cancelReconnect();
-                show('已达并发上限或配对被拒 · 点击重试');
+                const reasonText = String(event?.reason || '');
+                if (reasonText.includes('Per-account tab limit')) {
+                    show('单账号已满 3 路防风控上限 · 添加账号可扩容');
+                    status.title = '为降低 Google 风控风险，单账号最多并发 3 页；添加其他 Google 账号并打开新窗口可扩充至最多 5 路并发';
+                } else if (reasonText.includes('Maximum paired tabs')) {
+                    show('已满 5 页总并发上限 · 点击重试');
+                } else {
+                    show('配对被拒 · 点击重试');
+                }
                 return;
             }
             if (!isChat()) {
@@ -1020,7 +1195,8 @@
                 return;
             }
             scheduleReconnect();
-            show('连接已断开 · 自动重连中（点击停止）', '#695100');
+            show('等待 Antigravity 就绪 · 自动连接中', '#695100');
+            status.title = '正在自动等待并连接 Antigravity；点击可停止本页自动连接';
         };
         let receiveQueue = Promise.resolve();
         client.onmessage = event => {
@@ -1054,14 +1230,16 @@
                     client.close();
                     return;
                 }
-                const proof = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('confirm:' + nonce + ':' + msg.challenge)));
+                const rawAccountId = currentAccount() || ('slot:' + (accountSlot(location.href) || '0'));
+                const accountKey = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('account:' + rawAccountId))).slice(0, 16);
+                const proof = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('confirm:' + nonce + ':' + msg.challenge + ':' + accountKey)));
                 const s2cKeyHex = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('s2c:' + nonce + ':' + msg.challenge)));
                 const c2sKeyHex = hex(await crypto.subtle.sign('HMAC', key, encoder.encode('c2s:' + nonce + ':' + msg.challenge)));
                 client._session.s2cCryptoKey = await crypto.subtle.importKey('raw', encoder.encode(s2cKeyHex), {name: 'HMAC', hash: 'SHA-256'}, false, ['verify']);
                 client._session.c2sCryptoKey = await crypto.subtle.importKey('raw', encoder.encode(c2sKeyHex), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
                 if (socket !== client || client.readyState !== WebSocket.OPEN) return;
                 pairingState = 'awaiting-ready';
-                client.send(JSON.stringify({type: 'confirm', proof}));
+                client.send(JSON.stringify({type: 'confirm', proof, accountKey}));
                 return;
             }
             const payload = await verifyServerFrame(msg);
@@ -1104,7 +1282,13 @@
                 sendSigned(client, { id: payload.id, error: '当前会话正忙或未处于 Gemini 对话页。' });
                 return;
             }
-            const prefs = await storedPreferences();
+            let prefs;
+            try {
+                prefs = await storedPreferences();
+            } catch (err) {
+                sendSigned(client, { id: payload.id, error: err?.message || '扩展上下文已失效，请刷新当前标签页。' });
+                return;
+            }
             if (socket !== client || client.readyState !== WebSocket.OPEN) return;
             if (pending || !isChat() || pageUnloading) {
                 sendSigned(client, { id: payload.id, error: '当前会话正忙或未处于 Gemini 对话页。' });
@@ -1150,22 +1334,26 @@
 
     window.addEventListener('pageshow', () => {
         pageUnloading = false;
-        if (wantConnected && !socket && isChat()) {
+        if ((wantConnected || shouldAutoConnect()) && !socket && isChat()) {
             reconnectAttempt = 0;
             scheduleReconnect(true);
         }
     });
 
     setInterval(() => {
+        if (!isExtensionContextAlive()) {
+            handleInvalidatedContext();
+            return;
+        }
         if (socket && !pending && !isChat()) {
             try { socket.close(1000, 'Left chat'); } catch {}
-        } else if (wantConnected && !pageUnloading && !socket && !reconnectTimer && isChat()) {
+        } else if ((wantConnected || (shouldAutoConnect() && isAutoConnectPageReady())) && !pageUnloading && !socket && !reconnectTimer && isChat()) {
             scheduleReconnect(true);
         }
-    }, 2000);
+    }, 1000);
 
     const resumeReconnect = () => {
-        if (!document.hidden && wantConnected && !pageUnloading && !socket && isChat()) {
+        if (!document.hidden && (wantConnected || shouldAutoConnect()) && !pageUnloading && !socket && isChat()) {
             reconnectAttempt = 0;
             scheduleReconnect(true);
         }
@@ -1187,7 +1375,7 @@
             await chrome.storage.local.set({[STORAGE_KEY]: next});
             autoSend = next;
         } catch {
-            autoSend = await storedAutoSend();
+            try { autoSend = await storedAutoSend(); } catch { autoSend = false; }
             modeBtn.title = '保存模式失败，请重新加载扩展后再试。';
         } finally {
             renderMode();
@@ -1197,9 +1385,14 @@
 
     status.addEventListener('click', event => {
         if (!event.isTrusted) return;
+        if (contextInvalidated || !isExtensionContextAlive()) {
+            location.reload();
+            return;
+        }
         if (pending) {
             runRequest(pending, false);
         } else if (socket || wantConnected) {
+            manualDisconnected = true;
             wantConnected = false;
             cancelReconnect();
             if (socket) {
@@ -1211,24 +1404,46 @@
                 idle();
             }
         } else {
+            manualDisconnected = false;
+            capacityBlocked = false;
             connect(true);
         }
     });
 
     chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && STORAGE_KEY in changes) {
+        if (area !== 'local') return;
+        if (STORAGE_KEY in changes) {
             autoSend = changes[STORAGE_KEY].newValue === true;
             renderMode();
             if (!autoSend && pending?.skipReview && !pending.submitted) {
                 pending.autoSendRevoked = true;
             }
         }
+        if (AUTO_CONNECT_KEY in changes) {
+            autoConnect = changes[AUTO_CONNECT_KEY].newValue !== false;
+            if (autoConnect) {
+                manualDisconnected = false;
+                capacityBlocked = false;
+                if (!socket && !pageUnloading && isChat()) {
+                    reconnectAttempt = 0;
+                    connect(true);
+                }
+            } else {
+                wantConnected = false;
+                cancelReconnect();
+                if (!socket) idle();
+            }
+        }
     });
     renderMode();
-    storedAutoSend().then(mode => {
-        autoSend = mode;
+    idle();
+    storedPreferences().then(prefs => {
+        autoSend = prefs.autoSend;
+        autoConnect = prefs.autoConnect;
         renderMode();
         modeBtn.disabled = false;
-    });
-    idle();
+        if (shouldAutoConnect() && !socket && !wantConnected && !pageUnloading && isAutoConnectPageReady()) {
+            connect(true);
+        }
+    }).catch(() => {});
 })();

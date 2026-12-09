@@ -31,7 +31,7 @@ if (flag !== undefined && (flag !== "--docker-image" || !/^sha256:[0-9a-f]{64}$/
 const PORT = "24652";
 const ORIGIN = "https://gemini.google.com";
 const TOOL = "consult_gemini_web_pro";
-const EXPECTED_VERSION = "2.5.0";
+const EXPECTED_VERSION = "2.6.0";
 const SAMPLE = path.resolve(__dirname, "../sample/hello.txt");
 const HOST = path.resolve(__dirname, "../host/host-bridge.cjs");
 const BRIDGE = path.resolve(__dirname, "../container/bridge.mjs");
@@ -105,9 +105,9 @@ function mcpClient(child) {
     return {
         notify: (method, params) => send({ method, params }),
         raw: msg => child.stdin.write(JSON.stringify(msg) + "\n"),
-        async requestRaw(method, params, explicitId = ++id) {
+        async requestRaw(method, params, explicitId = ++id, timeoutMs = 8000) {
             const result = Promise.withResolvers();
-            const timer = setTimeout(() => result.reject(new Error("No MCP response for " + method)), 8000);
+            const timer = setTimeout(() => result.reject(new Error("No MCP response for " + method)), timeoutMs);
             responses.set(explicitId, result.resolve);
             try {
                 send({ id: explicitId, method, params });
@@ -117,8 +117,8 @@ function mcpClient(child) {
                 responses.delete(explicitId);
             }
         },
-        async request(method, params) {
-            const response = await this.requestRaw(method, params);
+        async request(method, params, timeoutMs = 8000) {
+            const response = await this.requestRaw(method, params, ++id, timeoutMs);
             assert.equal(response.error, undefined, `Unexpected RPC error: ${JSON.stringify(response.error)}`);
             return response.result;
         },
@@ -168,7 +168,7 @@ const toolError = (result, message) => {
     assert.match(result.content[0].text, message);
 };
 
-async function pairAuthenticatedBrowser(connect, secret) {
+async function pairAuthenticatedBrowser(connect, secret, accountKey = null) {
     const hmac = (key, data) => createHmac("sha256", key).update(data).digest("hex");
     const ws = connect();
     await next(ws, "open");
@@ -184,7 +184,12 @@ async function pairAuthenticatedBrowser(connect, secret) {
     let s2cSeq = 0;
     let c2sSeq = 0;
     const readyPromise = read(ws);
-    send(ws, { type: "confirm", proof: hmac(secret, "confirm:" + nonce + ":" + paired.challenge) });
+    const confirmProof = accountKey !== null
+        ? hmac(secret, "confirm:" + nonce + ":" + paired.challenge + ":" + accountKey)
+        : hmac(secret, "confirm:" + nonce + ":" + paired.challenge);
+    send(ws, accountKey !== null
+        ? { type: "confirm", proof: confirmProof, accountKey }
+        : { type: "confirm", proof: confirmProof });
     const readyFrame = await readyPromise;
     assert.equal(readyFrame.seq, ++s2cSeq);
     assert.equal(readyFrame.mac, hmac(s2cKey, `${readyFrame.seq}:${readyFrame.payload}`));
@@ -255,7 +260,7 @@ test("Manifest and package versions stay aligned at " + EXPECTED_VERSION, () => 
     assert.equal(plugin.version, EXPECTED_VERSION);
 });
 
-test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout: 60000 }, async t => {
+test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout: 90000 }, async t => {
     await checkTestPort();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "gwb-"));
     const secret = randomBytes(32).toString("hex");
@@ -282,7 +287,7 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         return ws;
     };
     const client = mcpClient(child);
-    const call = args => client.request("tools/call", { name: TOOL, arguments: args });
+    const call = (args, timeoutMs = 8000) => client.request("tools/call", { name: TOOL, arguments: args }, timeoutMs);
     const hmac = data => createHmac("sha256", secret).update(data).digest("hex");
 
     const result = await client.request("initialize", {
@@ -295,7 +300,6 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         assert.equal(result.serverInfo.version, EXPECTED_VERSION);
         client.notify("notifications/initialized");
         assert.deepEqual((await client.request("tools/list")).tools.map(tool => tool.name), [TOOL]);
-        toolError(await call({ task: "Sample question" }), /Connect the dedicated Gemini tab/);
         if (image) checkDockerSettings();
     });
 
@@ -312,7 +316,11 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
 
     let browser;
     const replayNonce = randomBytes(32).toString("hex");
-    await t.test("Mutual HMAC, confirmation, and directional session keys", async () => {
+    await t.test("Cold-start pairing wait, mutual HMAC, confirmation, and directional session keys", async () => {
+        // Issue a request while 0 tabs are connected; it must wait inside the 15s cold-start window and succeed once Tab 1 pairs.
+        const coldWaitP = call({ task: "Cold start auto-connect" });
+        await new Promise(r => setTimeout(r, 200));
+
         // Explicit nonce check so we can assert replay rejection later
         const ws = connect();
         await next(ws, "open");
@@ -349,6 +357,10 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
                 send(ws, { seq, payload: JSON.stringify(body), mac: "0".repeat(64) });
             }
         };
+        const coldFrame = await browser.readFrame();
+        assert.equal(coldFrame.prompt, "Cold start auto-connect");
+        browser.sendFrame({ id: coldFrame.id, reply: "Cold start succeeded." });
+        assert.deepEqual(await coldWaitP, { content: [{ type: "text", text: "Cold start succeeded." }] });
     });
 
     await t.test("File allowlist, model/reasoning validation, queuing and request-scoped cancellation", async () => {
@@ -433,16 +445,16 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         browser.sendFrame({ id: afterIdleReq.id, reply: "Resumed after idle." });
         assert.deepEqual(await afterIdleP, { content: [{ type: "text", text: "Resumed after idle." }] });
 
-        // Queue capacity cap (MAX_QUEUED_REQUESTS = 16): 1 active + 16 queued rejects the 17th cleanly.
+        // Queue capacity cap (MAX_QUEUED_REQUESTS = 20): 1 active + 20 queued rejects the 21st cleanly.
         const capPromptP = browser.readFrame();
         const capActiveP = call({ task: "Queue cap active" });
         const capReq = await capPromptP;
         const queuedSlots = [];
-        for (let i = 0; i < 16; i++) {
+        for (let i = 0; i < 20; i++) {
             queuedSlots.push(client.callWithId({ task: "Queue slot " + i }));
         }
         await new Promise(r => setTimeout(r, 50));
-        toolError(await call({ task: "Overflow 17" }), /Too many requests are already queued/);
+        toolError(await call({ task: "Overflow 21" }), /Too many requests are already queued/);
         for (const q of queuedSlots) {
             client.notify("notifications/cancelled", { requestId: q.requestId, reason: "cleanup queue" });
             q.cancelWait();
@@ -513,33 +525,66 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         });
     }
 
-    await t.test("Multi-tab parallelism, FIFO queue cancel, 4-tab cap (5th 1008), and tamper/disconnect isolation", async () => {
+    await t.test("Per-account 3-tab cap, multi-account 5-tab scale-up & alternation, jittered stagger, CAPTCHA circuit-breaker, and disconnect/timeout isolation", async () => {
+        // Same default account ("default"): Tab 1 (browser) + Tab 2 + Tab 3 succeed (MAX_TABS_PER_ACCOUNT = 3).
         const browser2 = await pairAuthenticatedBrowser(connect, secret);
         const browser3 = await pairAuthenticatedBrowser(connect, secret);
-        const browser4 = await pairAuthenticatedBrowser(connect, secret);
 
-        // 5th tab exceeds MAX_PAIRED_TABS = 4 and closes immediately with 1008.
-        const tab5 = connect();
-        const tab5Closed = next(tab5, "close");
-        await next(tab5, "open");
-        assert.equal((await tab5Closed)[0], 1008);
+        // 4th tab on the same account is rejected with 1008 Per-account tab limit reached.
+        const sameAcct4 = connect();
+        await next(sameAcct4, "open");
+        const n4 = randomBytes(32).toString("hex");
+        const p4P = read(sameAcct4);
+        send(sameAcct4, { type: "hello", nonce: n4, proof: hmac("client:" + n4) });
+        const p4 = await p4P;
+        const sameAcct4Closed = next(sameAcct4, "close");
+        send(sameAcct4, { type: "confirm", proof: hmac("confirm:" + n4 + ":" + p4.challenge) });
+        const [sameAcctCode, sameAcctReason] = await sameAcct4Closed;
+        assert.equal(sameAcctCode, 1008);
+        assert.match(sameAcctReason.toString("utf8"), /Per-account tab limit/);
 
-        // Close tabs 3 & 4 cleanly and wait before testing 2-tab parallelism & queuing.
+        // Invalid accountKey format is rejected with 1008.
+        const badAcct = connect();
+        await next(badAcct, "open");
+        const nb = randomBytes(32).toString("hex");
+        const pbP = read(badAcct);
+        send(badAcct, { type: "hello", nonce: nb, proof: hmac("client:" + nb) });
+        const pb = await pbP;
+        const badAcctClosed = next(badAcct, "close");
+        send(badAcct, { type: "confirm", proof: hmac("confirm:" + nb + ":" + pb.challenge), accountKey: "not-hex!" });
+        assert.equal((await badAcctClosed)[0], 1008);
+
+        // Second Google account (anonymous 16-hex key) expands total concurrency to 5 tabs.
+        const acctB = "b1b2b3b4b5b6b7b8";
+        const browser4 = await pairAuthenticatedBrowser(connect, secret, acctB);
+        const browser5 = await pairAuthenticatedBrowser(connect, secret, acctB);
+
+        // 6th tab exceeds MAX_PAIRED_TABS = 5 and closes immediately with 1008.
+        const tab6 = connect();
+        const tab6Closed = next(tab6, "close");
+        await next(tab6, "open");
+        assert.equal((await tab6Closed)[0], 1008);
+
+        // Close tabs 2, 3 (acct A) & 5 (acct B), keeping 1 tab on acct A (browser) and 1 tab on acct B (browser4).
+        const c2 = next(browser2.ws, "close");
         const c3 = next(browser3.ws, "close");
-        const c4 = next(browser4.ws, "close");
+        const c5 = next(browser5.ws, "close");
+        browser2.ws.close(1000, "done");
         browser3.ws.close(1000, "done");
-        browser4.ws.close(1000, "done");
-        await Promise.all([c3, c4]);
+        browser5.ws.close(1000, "done");
+        await Promise.all([c2, c3, c5]);
 
-        // True 2-tab parallel dispatch + busy-queue FIFO + in-queue cancellation.
-        const f1P = browser.readFrame();
-        const f2P = browser2.readFrame();
+        // Cross-account 2-tab parallel dispatch with 1.5-2.1s jittered stagger + busy-queue FIFO + in-queue cancellation.
+        await new Promise(r => setTimeout(r, 2200));
+        const f1P = browser.readFrame().then(f => ({ f, at: performance.now() }));
+        const f2P = browser4.readFrame().then(f => ({ f, at: performance.now() }));
         const pA = call({ task: "Parallel A" });
         const pB = call({ task: "Parallel B" });
-        const [f1, f2] = await Promise.all([f1P, f2P]);
+        const [{ f: f1, at: t1 }, { f: f2, at: t2 }] = await Promise.all([f1P, f2P]);
+        assert.ok(Math.abs(t2 - t1) >= 1400, `Expected >=1400ms jittered dispatch stagger, got ${Math.abs(t2 - t1).toFixed(1)}ms`);
         const tabForReq = new Map([
             [f1.prompt, { tab: browser, req: f1 }],
-            [f2.prompt, { tab: browser2, req: f2 }]
+            [f2.prompt, { tab: browser4, req: f2 }]
         ]);
         assert.equal(tabForReq.has("Parallel A"), true);
         assert.equal(tabForReq.has("Parallel B"), true);
@@ -564,26 +609,49 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         slotA.tab.sendFrame({ id: slotA.req.id, reply: "Reply A" });
         assert.deepEqual(await pA, { content: [{ type: "text", text: "Reply A" }] });
 
-        // Single-tab tampered MAC disconnects only Tab 1; Tab 2 continues serving normally.
+        // CAPTCHA circuit-breaker: when one tab reports captcha:true, queued work is paused/rejected immediately without spilling to the sibling account tab.
+        const cap1P = browser.readFrame();
+        const cap2P = browser4.readFrame();
+        const capJob1 = call({ task: "Captcha trigger" });
+        const capJob2 = call({ task: "In-flight sibling" });
+        const [capFrameA, capFrameB] = await Promise.all([cap1P, cap2P]);
+        const capMap = new Map([
+            [capFrameA.prompt, { tab: browser, req: capFrameA }],
+            [capFrameB.prompt, { tab: browser4, req: capFrameB }]
+        ]);
+        const capTrig = capMap.get("Captcha trigger");
+        const capSib = capMap.get("In-flight sibling");
+        assert.ok(capTrig && capSib);
+        const capQueued = call({ task: "Queued behind captcha" });
+        await new Promise(r => setTimeout(r, 60));
+        capTrig.tab.sendFrame({ id: capTrig.req.id, error: "检测到 Google 人机验证（reCAPTCHA）", captcha: true });
+        toolError(await capJob1, /人机验证/);
+        toolError(await capQueued, /human verification/i);
+        capSib.tab.sendFrame({ id: capSib.req.id, reply: "Sibling finished cleanly." });
+        assert.deepEqual(await capJob2, { content: [{ type: "text", text: "Sibling finished cleanly." }] });
+
+        // Single-tab tampered MAC disconnects only Tab 1; Tab B continues serving normally.
         const iso1P = browser.readFrame();
-        const iso2P = browser2.readFrame();
+        const iso2P = browser4.readFrame();
         const r1 = call({ task: "Tamper Tab 1" });
         const r2 = call({ task: "Keep Tab 2" });
-        const [req1, req2] = await Promise.all([iso1P, iso2P]);
+        const [isoFrameA, isoFrameB] = await Promise.all([iso1P, iso2P]);
+        const jobForBrowser = isoFrameA.prompt === "Tamper Tab 1" ? r1 : r2;
+        const jobForBrowser4 = isoFrameA.prompt === "Tamper Tab 1" ? r2 : r1;
         const closed1 = next(browser.ws, "close");
-        browser.sendTamperedFrame({ id: req1.id, reply: "Forged reply." });
+        browser.sendTamperedFrame({ id: isoFrameA.id, reply: "Forged reply." });
         assert.equal((await closed1)[0], 1008);
-        toolError(await r1, /tab disconnected/);
-        browser2.sendFrame({ id: req2.id, reply: "Tab 2 survived." });
-        assert.deepEqual(await r2, { content: [{ type: "text", text: "Tab 2 survived." }] });
+        toolError(await jobForBrowser, /tab disconnected/);
+        browser4.sendFrame({ id: isoFrameB.id, reply: "Tab 2 survived." });
+        assert.deepEqual(await jobForBrowser4, { content: [{ type: "text", text: "Tab 2 survived." }] });
 
         // Last remaining tab closing fails any remaining queued requests cleanly.
-        const lastP = browser2.readFrame();
+        const lastP = browser4.readFrame();
         const lastActive = call({ task: "Last active" });
         await lastP;
         const lastQueued = call({ task: "Last queued" });
-        const closed2 = next(browser2.ws, "close");
-        browser2.ws.close(1000, "closing last tab");
+        const closed2 = next(browser4.ws, "close");
+        browser4.ws.close(1000, "closing last tab");
         await closed2;
         toolError(await lastActive, /tab disconnected/);
         toolError(await lastQueued, /tab disconnected/);
@@ -594,6 +662,12 @@ test(image ? "Docker relay on port 24652" : "Local MCP on port 24652", { timeout
         const replayClosed = next(replay, "close");
         send(replay, { type: "hello", nonce: replayNonce, proof: hmac("client:" + replayNonce) });
         assert.equal((await replayClosed)[0], 1008);
+
+        // With 0 tabs connected, a new call waits ~15s (CONNECT_WAIT_MS) and then fails cleanly.
+        const waitStart = Date.now();
+        toolError(await call({ task: "Cold start timeout" }, 20000), /Connect the dedicated Gemini tab/);
+        const waitedMs = Date.now() - waitStart;
+        assert.ok(waitedMs >= 14500 && waitedMs <= 16800, `Expected ~15s cold-start wait, got ${waitedMs}ms`);
     });
 });
 

@@ -175,30 +175,66 @@ test("PowerShell install and uninstall scripts meet Windows 5.1+ encoding and se
     );
 });
 
-test("Multi-tab concurrency and auto-reconnect invariants stay intact", () => {
+test("Multi-tab concurrency, auto-connect and background-tab hardening invariants stay intact", () => {
     const bridgeText = fs.readFileSync(path.join(ROOT, "container/bridge.mjs"), "utf8");
-    assert.match(bridgeText, /const MAX_PAIRED_TABS = 4;/);
-    assert.match(bridgeText, /const MAX_QUEUED_REQUESTS = 16;/);
+    assert.match(bridgeText, /const MAX_PAIRED_TABS = 5;/);
+    assert.match(bridgeText, /const MAX_TABS_PER_ACCOUNT = 3;/);
+    assert.match(bridgeText, /const MAX_QUEUED_REQUESTS = 20;/);
+    assert.match(bridgeText, /const DISPATCH_STAGGER_MIN_MS = 1500;/);
+    assert.match(bridgeText, /const DISPATCH_STAGGER_JITTER_MS = 600;/);
+    assert.match(bridgeText, /const CONNECT_WAIT_MS = 15_000;/);
+    assert.match(bridgeText, /Per-account tab limit reached/);
+    assert.match(bridgeText, /body\.captcha === true/);
     assert.match(bridgeText, /const MAX_MISSED_PONGS = 2;/);
     assert.match(bridgeText, /const CANCEL_ACK_TIMEOUT_MS = 5_000;/);
     assert.match(bridgeText, /const pairedTabs = new Map\(\);/);
     assert.match(bridgeText, /const requestQueue = \[\];/);
     assert.match(bridgeText, /function drainQueue\(/);
+    assert.match(bridgeText, /performance\.now\(\)/);
     assert.match(bridgeText, /tab\.busyUntilIdle = true;/);
     assert.match(bridgeText, /process\.stdin\.once\("close", closeBridge\)/);
     assert.ok(
         bridgeText.indexOf('socket.once("error", () => socket.terminate());') < bridgeText.indexOf("if (pairedTabs.size >= MAX_PAIRED_TABS)"),
-        "bridge.mjs must attach socket error handler before rejecting 5th+ connections"
+        "bridge.mjs must attach socket error handler before rejecting 6th+ connections"
     );
 
+    const hostText = fs.readFileSync(path.join(ROOT, "host/host-bridge.cjs"), "utf8");
+    assert.match(hostText, /"--pids-limit", "128"/);
+    assert.match(hostText, /wsSockets\.size >= 12 \|\| unauthWsCount >= 6/);
+
+    const installShText = fs.readFileSync(path.join(ROOT, "scripts/install.sh"), "utf8");
+    const installPsText = fs.readFileSync(path.join(ROOT, "scripts/install.ps1"), "utf8");
+    for (const flag of [
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling"
+    ]) {
+        assert.ok(installShText.includes(flag), `install.sh must include ${flag}`);
+        assert.ok(installPsText.includes(flag), `install.ps1 must include ${flag}`);
+    }
+
     const contentText = fs.readFileSync(path.join(ROOT, "extension/content.js"), "utf8");
-    assert.match(contentText, /RECONNECT_DELAYS_MS = \[1500, 3000, 6000, 12000, 20000\]/);
+    assert.match(contentText, /RECONNECT_DELAYS_MS = \[1000, 2000, 3000, 5000\]/);
+    assert.match(contentText, /AUTO_CONNECT_KEY = 'agyBridgeAutoConnect'/);
     assert.match(contentText, /let wantConnected = false;/);
     assert.match(contentText, /event\?\.code === 1008/);
     assert.match(contentText, /function scheduleReconnect\(/);
     assert.match(contentText, /function waitUntilIdle\(/);
+    assert.match(contentText, /function isExtensionContextAlive\(/);
+    assert.match(contentText, /function handleInvalidatedContext\(/);
+    assert.match(contentText, /function detectVerificationChallenge\(/);
+    assert.match(contentText, /Per-account tab limit/);
+    assert.match(contentText, /accountKey/);
+    assert.match(contentText, /isAutoConnectPageReady/);
+    assert.match(contentText, /isActionReady/);
     assert.match(contentText, /addEventListener\('pageshow'/);
     assert.match(contentText, /function connect\(userInitiated = false\)/);
+
+    const popupHtml = fs.readFileSync(path.join(ROOT, "extension/popup.html"), "utf8");
+    const popupJs = fs.readFileSync(path.join(ROOT, "extension/popup.js"), "utf8");
+    assert.ok(popupHtml.includes('id="autoConnectToggle"'), "popup.html must include autoConnectToggle");
+    assert.ok(popupJs.includes("agyBridgeAutoConnect"), "popup.js must persist agyBridgeAutoConnect");
 });
 
 test("Extension UI automation and Markdown code-block extraction invariants", () => {
@@ -456,4 +492,64 @@ test("Extension UI automation and Markdown code-block extraction invariants", ()
         ]
     });
     assert.equal(extractResponseText(divsBody), "First\nSecond");
+});
+
+test("CAPTCHA challenge detection flags real verification UI without false positives on chat text", () => {
+    const contentText = fs.readFileSync(path.join(ROOT, "extension/content.js"), "utf8");
+    const startIdx = contentText.indexOf("    const captchaFrameSelector =");
+    const endIdx = contentText.indexOf("\n    const modeTriggerSelector =");
+    const fnStart = contentText.indexOf("    function detectVerificationChallenge()");
+    const fnEnd = contentText.indexOf("\n    function createCaptchaError(");
+    assert.ok(startIdx !== -1 && endIdx > startIdx, "captcha selector slice not found");
+    assert.ok(fnStart !== -1 && fnEnd > fnStart, "detectVerificationChallenge slice not found");
+
+    const runDetect = ({ pathname = "/app", href = "https://gemini.google.com/app", frames = [], widgets = [], dialogs = [] }) => {
+        const sandbox = {
+            location: { pathname, href },
+            visible: el => el._visible !== false,
+            normalize: s => String(s || "").replace(/\s+/g, " ").trim(),
+            document: {
+                querySelectorAll(sel) {
+                    if (sel.includes("iframe")) return frames;
+                    if (sel.includes(".g-recaptcha")) return widgets;
+                    if (sel.includes('[role="dialog"]')) return dialogs;
+                    return [];
+                }
+            },
+            module: { exports: {} }
+        };
+        vm.runInNewContext(
+            contentText.slice(startIdx, endIdx) + "\n" + contentText.slice(fnStart, fnEnd) +
+            "\nmodule.exports = { detectVerificationChallenge };",
+            sandbox
+        );
+        return sandbox.module.exports.detectVerificationChallenge();
+    };
+
+    const mkNode = ({ attrs = {}, text = "", width = 300, height = 200, inChat = false, classes = [], visible = true } = {}) => ({
+        _visible: visible,
+        innerText: text,
+        textContent: text,
+        classList: { contains: c => classes.includes(c) },
+        getAttribute: k => attrs[k] || "",
+        getBoundingClientRect: () => ({ width, height }),
+        closest: sel => {
+            if (inChat && sel.includes("model-response")) return {};
+            if (classes.includes("grecaptcha-badge") && sel.includes(".grecaptcha-badge")) return {};
+            return null;
+        }
+    });
+
+    // Clean chat or invisible reCAPTCHA badge or normal reply mentioning CAPTCHA -> no false positive
+    assert.equal(runDetect({}), "");
+    assert.equal(runDetect({
+        frames: [mkNode({ attrs: { src: "https://www.google.com/recaptcha/api2/anchor?size=invisible" }, width: 70, height: 60 })],
+        widgets: [mkNode({ classes: ["grecaptcha-badge"] }), mkNode({ inChat: true })],
+        dialogs: [mkNode({ text: "How does Google reCAPTCHA detect unusual traffic?", inChat: true })]
+    }), "");
+
+    // Real challenges must trigger immediately
+    assert.match(runDetect({ pathname: "/sorry/index", href: "https://www.google.com/sorry/index?continue=x" }), /\/sorry/);
+    assert.match(runDetect({ frames: [mkNode({ attrs: { src: "https://www.google.com/recaptcha/api2/bframe", title: "reCAPTCHA" }, width: 400, height: 500 })] }), /reCAPTCHA/);
+    assert.match(runDetect({ dialogs: [mkNode({ text: "请确认您不是机器人，检测到异常流量" })] }), /人机验证/);
 });

@@ -87,6 +87,16 @@
     <section class="card compact">
       <label class="toggle-row">
         <span>
+          <span class="section-title">打开页面自动连接</span>
+          <span class="option-desc">打开专用 Chrome 的 Gemini 对话页时自动连接 Antigravity（单账号最多 3 路防风控，多账号可扩至 5 路）；单页点击「点击断开」仅断开当前页。</span>
+        </span>
+        <input type="checkbox" id="autoConnectToggle" class="switch">
+      </label>
+    </section>
+
+    <section class="card compact">
+      <label class="toggle-row">
+        <span>
           <span class="section-title">自动发送模式</span>
           <span class="option-desc">关闭时每次发送前弹出审阅确认；与网页顶部按钮实时同步。开启后会直接发送给当前 Gemini 会话，敏感或跨项目任务建议保留审阅或新建对话。</span>
         </span>
@@ -101,7 +111,7 @@
           <span class="guide-link-hint">展开 3 步说明 ▾</span>
         </summary>
         <ol class="guide-steps">
-          <li>打开 <strong>gemini.google.com/app</strong>，点击网页顶部 <strong>「连接到 Antigravity」</strong> 变绿。</li>
+          <li>打开 <strong>gemini.google.com/app</strong>，扩展会自动连接 Antigravity 变绿（最多 5 页并行；也可在上方关闭自动连接改为手动点击）。</li>
           <li>在 Antigravity 输入 <code>/gemini 你的任务</code>，默认自动按上方所选模型与推理强度（出厂默认 <strong>Neon · xHigh</strong>）调度。</li>
           <li>可在 <code>/gemini</code> 中随时显式指定其他模型（如 <code>4 Hydrogen</code>、<code>Auto</code> 或 <code>current</code>），单次优先生效。</li>
         </ol>

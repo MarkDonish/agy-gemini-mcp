@@ -1,6 +1,6 @@
 {
   "name": "gemini-web-bridge-mcp",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Isolated MCP bridge from Antigravity App to web Gemini",
   "private": true,
   "type": "module",

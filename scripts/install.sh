@@ -246,7 +246,10 @@ else
     /usr/bin/open -b com.google.antigravity
 fi
 /usr/bin/open -n -a 'Google Chrome' --args "--user-data-dir=$browser_data" \
-    --no-first-run --no-default-browser-check --disable-sync --new-window 'https://gemini.google.com/app'
+    --no-first-run --no-default-browser-check --disable-sync \
+    --disable-background-timer-throttling --disable-backgrounding-occluded-windows \
+    --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling \
+    --new-window 'https://gemini.google.com/app'
 LAUNCHER
 } > "$launcher"
 chmod 700 "$launcher"

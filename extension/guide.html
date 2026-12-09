@@ -124,7 +124,7 @@
       <h2>3 步快速上手 <span class="pill">推荐顺序</span></h2>
       <ol>
         <li><strong>保持 Docker Desktop 与 Antigravity 插件开启</strong>：在 Antigravity 的 <em>Customizations → Plugins</em> 确认 <strong>Web Gemini Bridge</strong> 已启用，MCP 列表中存在 <code>gemini-web-bridge_bridge</code>。</li>
-        <li><strong>在专用 Chrome 打开 Gemini 并点击连接</strong>：登录你的目标 Google 账号，打开空白或空闲的 <code>gemini.google.com/app</code> 对话页，点击页面顶部悬浮栏左侧的 <strong>「连接到 Antigravity」</strong>，按钮变绿即配对成功。<strong>支持多标签页并行</strong>：可同时打开最多 4 个 Gemini 标签页各自点连接，多任务直接并行处理；即使只连了 1 页，并发请求也会自动排队顺序完成。</li>
+        <li><strong>在专用 Chrome 打开 Gemini 自动连接</strong>：登录你的目标 Google 账号，打开空白或空闲的 <code>gemini.google.com/app</code> 对话页后，扩展默认会自动连接 Antigravity 变绿（可在扩展弹窗关闭「打开页面自动连接」改回手动点击，或单页点击「点击断开」仅断开该页）。<strong>支持多标签页并行</strong>：为降低 Google 风控压力，单账号锁定最多 3 个并发页，添加其他 Google 账号可扩充至最多 5 路并行（自动跨账号交替分派）；超出并发的请求会自动排队顺序完成。</li>
         <li><strong>在 Antigravity 发送 <code>/gemini</code> 任务</strong>：输入 <code>/gemini 你的问题</code>，桥接器会按你在扩展弹窗中配置的默认模型与推理强度自动切换并回传结果；若遇后台休眠或网络闪断，扩展会自动尝试重连（手动点击「点击断开」才会彻底停止）。</li>
       </ol>
     </section>

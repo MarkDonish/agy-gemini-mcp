@@ -492,7 +492,7 @@ fs.writeFileSync(path.join(plugin, "mcp_config.json"), JSON.stringify(configurat
         '  echo Google Chrome was not found in standard Windows folders. >&2',
         '  exit /b 1',
         ')',
-        'start "" "%CHROME_BIN%" "--user-data-dir=%BROWSER_DATA%" --no-first-run --no-default-browser-check --disable-sync --new-window "https://gemini.google.com/app"',
+        'start "" "%CHROME_BIN%" "--user-data-dir=%BROWSER_DATA%" --no-first-run --no-default-browser-check --disable-sync --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling --new-window "https://gemini.google.com/app"',
         'exit /b 0'
     )
     $launcherPath = Join-Path $appNew 'Open Gemini Web Bridge.cmd'
